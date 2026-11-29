@@ -10,13 +10,14 @@ import {
   extractUnitIds,
   parseAnyStoryboard,
   parseAssetNames,
+  parseBindingManifest,
   parseFrameName,
   parseSegmentManifest,
   parseVoiceDialoguePack,
   resolveAudioRefs,
   resolveBindingAssets,
   summarize,
-} from "./storyboard_parser.js?v=20261128a";
+} from "./storyboard_parser.js?v=20261129a";
 import {
   applyUnitParams,
   autoDetectTargets,
@@ -81,7 +82,7 @@ const STORAGE_KEY = "comfy.storyboard.panel.v1";
 const SETTINGS_REV = 3;
 // 面板版本号以插件 __version__ 为准，打开面板时从 /storyboard/version 取；
 // 下面的值只是后端接口不可用时（旧后端 / zip 安装）的占位
-let PANEL_VERSION = `v0.53.72 · 接点 · ${BRIDGE_BUILD}`;
+let PANEL_VERSION = `v0.53.73 · 接点 · ${BRIDGE_BUILD}`;
 const DRAFT_STEPS = 6;
 // 原生 Ref2V 没有 H3 计划节点，草稿靠降像素档：0.25MP 约等于 640×360
 const DRAFT_MEGAPIXELS = 0.25;
@@ -570,6 +571,8 @@ const LIBRARY_KEY = "comfy.storyboard.library.v1";
  */
 const libraryStore = loadLibraryStore();
 const fileHandles = new Map();
+/** 本次会话已经确认过「在 ComfyUI input 里」的文件名，避免每次应用都发 HEAD */
+const verifiedInput = new Set();
 let librarySync = null; // { total, done, uploaded, failed, running }
 let libraryListener = () => {};
 
@@ -2160,12 +2163,16 @@ export function createStoryboardPanel(root, app) {
   /** 帧图按原图上传（不做白底抠图） */
   async function uploadFrameAsset(entry) {
     if (!entry) return null;
-    if (entry.uploadedFrameName) return entry.uploadedFrameName;
     const file = fileHandles.get(entry.path);
+    // 同 uploadAsset：上次会话记下的 uploadedFrameName 可能已经不在 input 里
+    if (entry.uploadedFrameName && (await reusableInputName(entry.uploadedFrameName, file ? file.size : null))) {
+      return entry.uploadedFrameName;
+    }
+    entry.uploadedFrameName = "";
     if (!file) return null;
     try {
       // 服务器 input 里已有同名同大小的帧图就复用，重选素材库不白传
-      if (await inputFileExists(entry.name, file.size)) {
+      if (await reusableInputName(entry.name, file.size)) {
         entry.uploadedFrameName = entry.name;
         return entry.name;
       }
@@ -2178,6 +2185,7 @@ export function createStoryboardPanel(root, app) {
       const name = data && data.name ? (data.subfolder ? `${data.subfolder}/${data.name}` : data.name) : "";
       if (!name) return null;
       entry.uploadedFrameName = name;
+      verifiedInput.add(name);
       return name;
     } catch (error) {
       return null;
@@ -2300,8 +2308,19 @@ export function createStoryboardPanel(root, app) {
     // 素材连接参考条件必须经过规则桥（没有就自动插入并改接）
     list = routeReferenceSlotsThroughBridge(app);
     writeRuleBridgeText(app, referenceRulePrefix(Math.max(1, list.length)));
-    // 本镜素材已经全部待在对的参考位里：重复点击不再清空、不再上传
-    if (referenceSlotsMatch(list, picks)) {
+    // 本镜素材已经全部待在对的参考位里：重复点击不再清空、不再上传。
+    // 但参考位里的文件名可能是上一次会话留下的，容器重启后文件已经不在 input：
+    // 先确认一遍（每个名字一次 HEAD），确认不了就走重新上传的流程
+    let stale = false;
+    for (const pick of picks) {
+      const expected = pick.entry.uploadedName || pick.entry.name;
+      const file = fileHandles.get(pick.entry.path);
+      if (!(await reusableInputName(expected, file ? file.size : null))) {
+        stale = true;
+        break;
+      }
+    }
+    if (!stale && referenceSlotsMatch(list, picks)) {
       return {
         ok: true,
         message: picks.length
@@ -3200,13 +3219,28 @@ export function createStoryboardPanel(root, app) {
     }
   }
 
+  /** localStorage 里存的 uploadedName 可能来自上一个容器 / 上一次会话：复用前先确认文件还在 */
+  async function reusableInputName(name, size = null) {
+    if (!name) return false;
+    if (verifiedInput.has(name)) return true;
+    // 抠图后的文件名和原图大小不一样，别拿原图大小去比
+    const compare = /_cut\.png$/i.test(name) ? null : size;
+    if (!(await inputFileExists(name, compare))) return false;
+    verifiedInput.add(name);
+    return true;
+  }
+
   async function uploadAsset(entry, persistNow = true) {
-    if (entry.uploadedName) return entry.uploadedName;
     if (!entry.image && !entry.audio) return null;
     let file = fileHandles.get(entry.path);
+    // 直接信 uploadedName 会把已经不存在的文件名写进加载节点，排队时报 Invalid image file
+    if (entry.uploadedName && (await reusableInputName(entry.uploadedName, file ? file.size : null))) {
+      return entry.uploadedName;
+    }
+    entry.uploadedName = "";
     // 没勾抠图时，服务器 input 里已有同名同大小的文件就直接复用；
     // 这样重选素材库不会把整批文件再白传一遍
-    if (!(entry.image && settings().cutout) && (await inputFileExists(entry.name, file ? file.size : null))) {
+    if (!(entry.image && settings().cutout) && (await reusableInputName(entry.name, file ? file.size : null))) {
       entry.uploadedName = entry.name;
       entry.uploadError = "";
       if (persistNow) {
@@ -3248,6 +3282,7 @@ export function createStoryboardPanel(root, app) {
       }
       entry.uploadedName = name;
       entry.uploadError = "";
+      verifiedInput.add(name);
       if (persistNow) {
         saveLibraryStore();
         persist();
@@ -4646,7 +4681,7 @@ export function createStoryboardPanel(root, app) {
   }
 
   // 提示词包里的三类镜表 + 几张附表，按内容认；文件名前缀作兜底（00~12 是出包端固定编号）
-  const PACK_KIND_LABEL = { segments: "13 分段投喂", units: "12 单元稿", json: "09 JSON", csv: "07 CSV", txt: "05 TXT", shots: "01 分镜", assets: "03 素材", frames: "02 首尾帧", voicedlg: "04 声音与对白", manifest: "13 段清单" };
+  const PACK_KIND_LABEL = { segments: "13 分段投喂", units: "12 单元稿", json: "09 JSON", csv: "07 CSV", txt: "05 TXT", shots: "01 分镜", assets: "03 素材", frames: "02 首尾帧", voicedlg: "04 声音与对白", manifest: "13 段清单", bindings: "挂图清单" };
   const PACK_FILE_KIND = {
     "00": "doc",
     "01": "shots",
@@ -4671,6 +4706,8 @@ export function createStoryboardPanel(root, app) {
     voicedlg: "04 是声音与对白表：请和 09 / 12 / 13 一起多选导入，台词会按镜号并进对应卡",
     voice: "这是音色清单：音色已写在单元提示词的「音色绑定」行，不用单独导入",
     manifest: "13 段清单只用来核对段数 / 时长，不参与导入；请导入 13-分段投喂_结构化成片提示词.md",
+    bindings: "挂图清单用来把段内图位对到素材编号，会和 13 一起自动读入（名单里的「缺」要先补素材）",
+    aux: "v10 的辅助文件（素材清单 / 场景坐标 / 段数据 / 关键帧清单）不参与导入",
     contract: "13 解析契约是给解析端的说明书（里面有段头示例），不含成片分镜，不用导入",
   };
 
@@ -4794,6 +4831,8 @@ export function createStoryboardPanel(root, app) {
     // 段头 + subject_definitions 必须同时出现，对照说明不会被误判
     if (/^#{2,4}\s+段\s*\d{1,3}\s*[·・]\s*镜头/m.test(whole) && /^subject_definitions:/m.test(whole)) return "segments";
     if (/^#{2,4}\s+(?:U\d{3}|镜\s*\d{3})\s*[·・]\s*镜头/m.test(whole) && /^subject_definitions:/m.test(whole)) return "units";
+    // v10 起新增的辅助文件：素材清单 / 场景坐标 / 段数据 / 关键帧清单，都不当 09 镜表用
+    if (/^(?:asset_manifest|shots[-_]|scene[-_])/i.test(lower) || /关键帧清单/.test(String(name || ""))) return "aux";
     if (/\.json$/i.test(lower) || /^\uFEFF?\s*\{/.test(head)) return "json";
     if (/\.csv$/i.test(lower) || (/镜头号/.test(head.split(/\r?\n/, 1)[0] || "") && head.includes(","))) return "csv";
     if (/【镜头\s*\d+】/.test(head)) return "txt";
@@ -4803,6 +4842,7 @@ export function createStoryboardPanel(root, app) {
     if (/首帧提示词\s*[（(]/.test(head)) return "frames";
     if (/投喂段清单/.test(head)) return "manifest";
     if (/^#{1,3}\s*.*单元切分清单/m.test(head)) return "manifest";
+    if (/^#{1,3}\s*挂图清单/m.test(head)) return "bindings";
     if (prefix && PACK_FILE_KIND[prefix]) return PACK_FILE_KIND[prefix];
     if (/^#{1,6}\s*镜头\s*\d+/m.test(head)) return "shots";
     return "";
@@ -4878,6 +4918,41 @@ export function createStoryboardPanel(root, app) {
     if (diffs.length) {
       logLine(`段清单对账不一致：${diffs.slice(0, 6).join("、")}${diffs.length > 6 ? "…" : ""}`, "warn");
     }
+    return applied;
+  }
+
+  /** 挂图清单：段内 <Picture N> → 素材编号。出包端已经从 13 + 03 算好，优先于按名字猜 */
+  function applyBindingManifest(rows) {
+    if (!Array.isArray(rows) || !rows.length || !state.doc) return 0;
+    const byId = new Map(state.doc.units.map((unit) => [unit.id, unit]));
+    const grouped = new Map();
+    rows.forEach((row) => {
+      if (!grouped.has(row.seg)) grouped.set(row.seg, []);
+      grouped.get(row.seg).push(row);
+    });
+    let applied = 0;
+    grouped.forEach((list, seg) => {
+      const unit = byId.get(`D${seg}`);
+      if (!unit) return;
+      list.sort((a, b) => a.picture - b.picture);
+      const binds = list.map((row) => ({
+        picture: row.picture,
+        code: row.code || "",
+        name: row.name || "",
+        label: row.name || "",
+        kind: row.kind || "",
+      }));
+      const codes = [];
+      binds.forEach((bind) => {
+        if (bind.code && !codes.includes(bind.code)) codes.push(bind.code);
+      });
+      const before = (unit.assets || []).join(",");
+      unit.assetBindings = binds;
+      if (before !== codes.join(",")) {
+        unit.assets = codes;
+        applied += 1;
+      }
+    });
     return applied;
   }
 
@@ -5039,7 +5114,7 @@ export function createStoryboardPanel(root, app) {
       entry.kind = packKindOf(entry.file.name, entry.text);
     });
     // 附表不参与主源与镜数核对：03 只用于补名称，02 只提示，00/05/07 直接忽略
-    const ignored = entries.filter((entry) => ["doc", "discussion", "negative"].includes(entry.kind));
+    const ignored = entries.filter((entry) => ["doc", "discussion", "negative", "aux"].includes(entry.kind));
     const usable = entries.filter((entry) => !PACK_KIND_HINT[entry.kind]);
     if (ignored.length) {
       logLine(`已忽略非镜表：${ignored.map((entry) => entry.file.name).join("、")}`, "info");
@@ -5134,6 +5209,15 @@ export function createStoryboardPanel(root, app) {
       logLine("这次没选 09-分镜表.json：素材编号只能从正文里抽，可能不全；建议整包多选导入", "warn");
     }
     if (state.doc) {
+      // 挂图清单（13 v10 起）：出包端已算好「段内图位 → 素材编号」，先按它挂，再退回按名字猜
+      const bindingsEntry = entries.find((entry) => entry.kind === "bindings");
+      if (bindingsEntry && state.doc.segmentContract) {
+        const applied = applyBindingManifest(parseBindingManifest(bindingsEntry.text));
+        if (applied) {
+          renderList();
+          logLine(`已按挂图清单对上 ${applied} 段的图位编号`, "ok");
+        }
+      }
       const resolved = resolveBindingAssets(state.doc.units, state.doc.assetNames);
       if (resolved) {
         renderList();

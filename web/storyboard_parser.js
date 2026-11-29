@@ -878,6 +878,31 @@ export function parseSegmentManifest(text) {
   return rows;
 }
 
+/** 13 v10 起的「挂图清单」：段 | Picture | 类别 | 名称 | 素材编号 | 素材文件
+ *  出包端已经把「段内图位 → 素材编号」算好了，面板直接照表挂图，不再靠名字猜 */
+export function parseBindingManifest(text) {
+  const rows = [];
+  String(text || "")
+    .split(/\r?\n/)
+    .forEach((line) => {
+      if (!line.trim().startsWith("|")) return;
+      const cells = line.split("|").map((cell) => cell.trim()).slice(1, -1);
+      if (cells.length < 5) return;
+      const seg = cells[0].match(/^(\d{1,3})$/);
+      const picture = Number(cells[1]);
+      if (!seg || !Number.isFinite(picture) || picture < 1) return;
+      rows.push({
+        seg: seg[1].padStart(2, "0"),
+        picture,
+        kind: cells[2] || "",
+        name: cells[3] || "",
+        code: cells[4] ? normalizeAssetCode(cells[4]) : "",
+        file: cells[5] || "",
+      });
+    });
+  return rows;
+}
+
 /** 分段投喂自检：段头镜数 / 切点 / 结尾时间 / 台词留白 / Subject 定义 / 保留分析 / 图位 / 帧秒自洽 */
 function validateSegmentUnits(units, warnings) {
   (units || []).forEach((unit) => {
@@ -890,7 +915,14 @@ function validateSegmentUnits(units, warnings) {
     const speakers = new Set((body.match(/\((S\d+)\)/g) || []).map((item) => item.slice(1, -1)));
     if (speakers.size > 2) warnings.push(`${unit.id} 有 ${speakers.size} 个说话人（上限 2）`);
     const duration = Number(unit.duration) || 0;
-    if (duration > 15.01) warnings.push(`${unit.id} 时长 ${duration} 秒，超过单段 15 秒`);
+    // 新包的段头直接写吸附后的帧数与秒数（362 帧 = 15.083 秒），按帧判上限才准：
+    // 5+17n 网格上「15 秒」这一档落下来就是 15.083 秒，不是超时
+    const framesTotal = Number(unit.frames) || 0;
+    if (framesTotal ? framesTotal > 362 : duration > 15.01) {
+      warnings.push(
+        `${unit.id} 生成 ${framesTotal || "-"} 帧（${duration} 秒），超过 H3 单段 362 帧 / 15 秒上限`
+      );
+    }
     // 帧与秒自洽：段头帧数 = round(秒 × 24)（130 帧 = 5.42 秒 ≈ 5.4 ✓）
     const nominal = Number(unit.nominalFrames) || 0;
     if (nominal && duration && Math.abs(nominal / 24 - duration) > 0.06) {
@@ -937,14 +969,15 @@ function validateSegmentUnits(units, warnings) {
     if (cuts.some((value, index) => index > 0 && value <= cuts[index - 1])) {
       warnings.push(`${unit.id} 段内时间码没有递增`);
     }
-    const beyond = cuts.find((value) => duration && value >= duration);
+    // 切点 / 结尾时间都可能比吸附后的段长多出不到一格（17 帧 = 0.708 秒），留 0.8 秒余量
+    const beyond = cuts.find((value) => duration && value >= duration + 0.8);
     if (beyond != null) {
       warnings.push(`${unit.id} 时间码 ${label(beyond)} 超过段尾 ${duration} 秒`);
     }
-    // 写了 `The shot ends at` 的段落，结尾时间必须正好是段长；没写不报
+    // 写了 `The shot ends at` 的段落，结尾时间必须落在段长上；没写不报
     body.replace(/ends at (\d{2}):(\d{2})\.(\d{3})/g, (_, m, s, ms) => {
       const end = timeOf(m, s, ms);
-      if (duration && Math.abs(end - duration) > 0.05) {
+      if (duration && Math.abs(end - duration) > 0.8) {
         warnings.push(`${unit.id} 结尾时间 ${label(end)} 与段长 ${duration} 秒不符`);
       }
       return "";
