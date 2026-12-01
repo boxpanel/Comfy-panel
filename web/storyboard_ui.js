@@ -82,7 +82,7 @@ const STORAGE_KEY = "comfy.storyboard.panel.v1";
 const SETTINGS_REV = 3;
 // 面板版本号以插件 __version__ 为准，打开面板时从 /storyboard/version 取；
 // 下面的值只是后端接口不可用时（旧后端 / zip 安装）的占位
-let PANEL_VERSION = `v0.53.73 · 接点 · ${BRIDGE_BUILD}`;
+let PANEL_VERSION = `v0.53.74 · 接点 · ${BRIDGE_BUILD}`;
 const DRAFT_STEPS = 6;
 // 原生 Ref2V 没有 H3 计划节点，草稿靠降像素档：0.25MP 约等于 640×360
 const DRAFT_MEGAPIXELS = 0.25;
@@ -481,6 +481,10 @@ function loadState() {
   return {
     raw: typeof saved.raw === "string" ? saved.raw : "",
     applied: saved.applied && typeof saved.applied === "object" ? saved.applied : {},
+    // 上游改动导致作废、需要重跑的段（卡片上显示 ⟳）
+    stale: saved.stale && typeof saved.stale === "object" ? saved.stale : {},
+    // 上次应用时的参数指纹：内容没变时重复应用不作废下游
+    fingerprint: saved.fingerprint && typeof saved.fingerprint === "object" ? saved.fingerprint : {},
     images: saved.images && typeof saved.images === "object" ? saved.images : {},
     tags: saved.tags && typeof saved.tags === "object" ? saved.tags : {},
     // 每镜生成出来的视频（自动模式记录），供下一镜当参考视频/抽末帧用
@@ -890,7 +894,12 @@ export function createStoryboardPanel(root, app) {
         .then((data) => {
           const videos = collectOutputVideos(data && data[promptId]);
           if (!videos.length) return;
-          state.shots[appliedUnitId] = { ...videos[0], at: Date.now() };
+          const boundUnit = state.doc && state.doc.units.find((item) => item.id === appliedUnitId);
+          recordShot(appliedUnitId, {
+            ...videos[0],
+            frames: Number(boundUnit && boundUnit.frames) || 0,
+            at: Date.now(),
+          });
           persist();
           // 下一镜卡片上要出现「取上一镜末帧」
           renderList();
@@ -908,6 +917,8 @@ export function createStoryboardPanel(root, app) {
           settings: state.settings,
           settingsRev: SETTINGS_REV,
           applied: state.applied,
+          stale: state.stale,
+          fingerprint: state.fingerprint,
           images: state.images,
           tags: state.tags,
           shots: state.shots,
@@ -1553,7 +1564,11 @@ export function createStoryboardPanel(root, app) {
     }
     const wired = wireTaggedReferences(app);
     // 旧参考节点被清掉后，之前写入计划里的 @旧标签也会失效，需要重新逐镜应用
-    if (pruned.nodes) state.applied = {};
+    if (pruned.nodes) {
+      state.applied = {};
+      state.stale = {};
+      state.fingerprint = {};
+    }
     persist();
     if (pruned.nodes) renderAll();
     else renderAssets();
@@ -2737,10 +2752,26 @@ export function createStoryboardPanel(root, app) {
     }
     const prev = previousUnit(unit);
     const shot = prev ? state.shots[prev.id] : null;
-    if (!prev || !shot || !shot.filename) {
+    if (!prev) {
       const cleared = clearVideoSlotsFrom(app, 0);
       return { ok: true, message: cleared ? `已断开上一镜的参考视频（${cleared} 路）` : "" };
     }
+    if (!shot || !shot.filename) {
+      const cleared = clearVideoSlotsFrom(app, 0);
+      return {
+        ok: true,
+        message: `${unit.id} 标了尾帧续接，但 ${prev.id} 还没有成片——先跑 ${prev.id}，否则这一段接不上${
+          cleared ? `（已清空上一镜残留 ${cleared} 路参考视频）` : ""
+        }`,
+      };
+    }
+    // 上一段成片是按当时的帧数生成的：段头后来改过长度，续接会跳帧、尾帧也对不上
+    const prevFrames = Number(shot.frames) || 0;
+    const nowFrames = Number(prev.frames) || 0;
+    const framesNote =
+      prevFrames && nowFrames && prevFrames !== nowFrames
+        ? `；注意：${prev.id} 成片是 ${prevFrames} 帧，现在段头是 ${nowFrames} 帧，建议先重跑 ${prev.id}`
+        : "";
     // 先让后端转存到 input；文件不在了就跳过接续，别让 VHS 校验把整批停下
     const staged = await stageVideoForLoad(shot);
     if (staged === "") {
@@ -2762,7 +2793,7 @@ export function createStoryboardPanel(root, app) {
     const result = ensureReferenceVideo(app, 0, staged || annotatedVideoName(shot));
     if (!result.ok) return { ok: true, message: `参考视频没接上：${result.message}` };
     lastVideoBound = { unitId: prev.id, filename: shot.filename };
-    return { ok: true, message: `参考视频 ← ${prev.id}` };
+    return { ok: true, message: `参考视频 ← ${prev.id}${framesNote}` };
   }
 
   /** 本镜是否武打：用户手动覆盖优先；自动判断只在「武打自动」勾上时生效 */
@@ -3476,6 +3507,7 @@ export function createStoryboardPanel(root, app) {
   function cardHtml(unit) {
     const expanded = !!state.expanded[unit.id];
     const applied = !!state.applied[unit.id];
+    const stale = !applied && !!state.stale[unit.id];
     const verdict = state.verdict[unit.id] === "pass" || state.verdict[unit.id] === "fail" ? state.verdict[unit.id] : "";
     const shot = state.videos[unit.id];
     const verdictLabel = verdict === "pass" ? "合格" : verdict === "fail" ? "不合格" : "待检";
@@ -3533,7 +3565,9 @@ export function createStoryboardPanel(root, app) {
           }（${fight.manual ? "手动" : fight.autoOff ? "自动已关" : "按分镜自动"}），点击切换">武打${fight.manual ? "·手动" : ""}</span>
           <span class="sb-joint ${joint}" title="接点：${JOINT_LABEL[joint]} · ${JOINT_HINT[joint]}">${JOINT_LABEL[joint]}</span>
           <span class="sb-verdict ${verdict}" data-act="verdict" title="验收：点击切换 待检 → 合格 → 不合格">${verdictLabel}</span>
-          <span class="sb-check">${applied ? "✓" : ""}</span>
+          <span class="sb-check" title="${stale ? "上游改动过，这一段需要重跑" : applied ? "已应用" : ""}">${
+            applied ? "✓" : stale ? "⟳" : ""
+          }</span>
         </div>
         <div class="sb-zh ${expanded ? "open" : ""}">${escapeHtml(unit.promptZh || "（无中文提示词）")}</div>
         ${unit.promptEn ? `<div class="sb-en ${expanded ? "open" : ""}">${escapeHtml(unit.promptEn)}</div>` : ""}
@@ -3861,19 +3895,85 @@ export function createStoryboardPanel(root, app) {
     return Array.from(new Set(list.map((item) => map[item] || item)));
   }
 
+  /** 这一镜「应用」时的参数指纹：内容没变时重复应用不作废下游 */
+  function unitFingerprint(unit) {
+    return [
+      unit.promptEn || "",
+      unit.promptZh || "",
+      (unit.assets || []).join(","),
+      unit.frames || 0,
+      (unit.audioRefs || []).map((ref) => ref.code || ref.name || "").join(","),
+      typeof state.fight[unit.id] === "boolean" ? String(state.fight[unit.id]) : "",
+      String(settings().seed),
+      settings().randomSeed ? "random" : "fixed",
+      state.quality || "",
+    ].join("|");
+  }
+
+  /** 续接链：重跑某段后，下游靠它尾帧续接的段全部作废；遇到首帧锚定 / 硬切就断链 */
+  function invalidateDownstream(unit) {
+    const units = (state.doc && state.doc.units) || [];
+    const at = units.findIndex((item) => item.id === unit.id);
+    if (at < 0) return [];
+    const dropped = [];
+    for (let i = at + 1; i < units.length; i += 1) {
+      const next = units[i];
+      if (!next.continuityFromPrev || unitJoint(next) === "hard") break;
+      if (!state.applied[next.id]) continue;
+      delete state.applied[next.id];
+      state.stale[next.id] = Date.now();
+      // 作废的段重新勾上，自动模式会按顺序补跑它们
+      state.selected[next.id] = true;
+      dropped.push(next.id);
+    }
+    return dropped;
+  }
+
+  /** 记住某镜新出的成片：画面换了，下游靠它尾帧续接的段一律作废 */
+  function recordShot(unitId, video) {
+    state.shots[unitId] = video;
+    state.videos[unitId] = video;
+    const unit = state.doc && state.doc.units.find((item) => item.id === unitId);
+    if (!unit) return [];
+    const dropped = invalidateDownstream(unit);
+    if (dropped.length) {
+      logLine(
+        `${unitId} 重新出片 → 下游续接段作废，需要重跑：${dropped.slice(0, 6).join("、")}${dropped.length > 6 ? "…" : ""}`,
+        "warn"
+      );
+    }
+    return dropped;
+  }
+
   function markApplied(unit, ok) {
+    let dropped = [];
     if (ok) {
+      const fingerprint = unitFingerprint(unit);
+      const changed = !!state.fingerprint[unit.id] && state.fingerprint[unit.id] !== fingerprint;
+      state.fingerprint[unit.id] = fingerprint;
       state.applied[unit.id] = Date.now();
+      delete state.stale[unit.id];
+      if (changed) dropped = invalidateDownstream(unit);
+      if (dropped.length) {
+        logLine(
+          `${unit.id} 的参数 / 素材变过 → 下游续接段作废，需要重跑：${dropped.slice(0, 6).join("、")}${
+            dropped.length > 6 ? "…" : ""
+          }`,
+          "warn"
+        );
+      }
       persist();
     }
     if (state.hideDone && ok) {
+      renderList();
+    } else if (dropped.length) {
       renderList();
     } else {
       const card = el.list.querySelector(`[data-id="${unit.id}"]`);
       if (card) {
         card.classList.toggle("is-applied", !!state.applied[unit.id]);
         const check = card.querySelector(".sb-check");
-        if (check) check.textContent = state.applied[unit.id] ? "✓" : "";
+        if (check) check.textContent = state.applied[unit.id] ? "✓" : state.stale[unit.id] ? "⟳" : "";
       }
     }
     renderProgress();
@@ -4471,8 +4571,9 @@ export function createStoryboardPanel(root, app) {
         }
         // 记下这一镜的输出视频：下一镜会把它接到 ref_videos（<Video 1>）
         if (finished.videos && finished.videos.length) {
-          state.shots[unit.id] = { ...finished.videos[0], at: Date.now() };
-          state.videos[unit.id] = { ...finished.videos[0], at: Date.now() };
+          // 记下生成时的帧数：段头后来改过长度时，接续前能提示先重跑上一段；
+          // 新出片会作废下游续接段，避免前后动作断层
+          recordShot(unit.id, { ...finished.videos[0], frames: Number(unit.frames) || 0, at: Date.now() });
         } else {
           delete state.shots[unit.id];
           delete state.videos[unit.id];
@@ -4582,6 +4683,8 @@ export function createStoryboardPanel(root, app) {
       logLine("已采用提示词包的全局负向提示词", "ok");
     }
     state.applied = {};
+    state.stale = {};
+    state.fingerprint = {};
     // 换了一份文档，上一份按镜号补的素材编号作废
     state.assetExtra = {};
     // 新文档导入后总清单全部重新勾选
@@ -5321,6 +5424,8 @@ export function createStoryboardPanel(root, app) {
     state.raw = "";
     state.doc = null;
     state.applied = {};
+    state.stale = {};
+    state.fingerprint = {};
     state.videos = {};
     state.verdict = {};
     el.text.value = "";
