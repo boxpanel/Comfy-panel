@@ -82,7 +82,7 @@ const STORAGE_KEY = "comfy.storyboard.panel.v1";
 const SETTINGS_REV = 3;
 // 面板版本号以插件 __version__ 为准，打开面板时从 /storyboard/version 取；
 // 下面的值只是后端接口不可用时（旧后端 / zip 安装）的占位
-let PANEL_VERSION = `v0.53.74 · 接点 · ${BRIDGE_BUILD}`;
+let PANEL_VERSION = `v0.53.75 · 接点 · ${BRIDGE_BUILD}`;
 const DRAFT_STEPS = 6;
 // 原生 Ref2V 没有 H3 计划节点，草稿靠降像素档：0.25MP 约等于 640×360
 const DRAFT_MEGAPIXELS = 0.25;
@@ -4352,6 +4352,39 @@ export function createStoryboardPanel(root, app) {
     return false;
   }
 
+  /** 释放服务器里的节点缓存（不卸载模型）：长片逐段跑时内存才不会一段段叠上去 */
+  async function releaseServerMemory() {
+    try {
+      await api.fetchApi("/free", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ unload_models: false, free_memory: true }),
+      });
+      return true;
+    } catch (error) {
+      return false;
+    }
+  }
+
+  /** 读服务器剩余内存（GB）；接口拿不到就返回 null */
+  async function serverMemory() {
+    try {
+      const response = await api.fetchApi("/system_stats", { cache: "no-store" });
+      if (!response.ok) return null;
+      const data = await response.json();
+      const system = (data && data.system) || {};
+      const devices = Array.isArray(data && data.devices) ? data.devices : [];
+      const sum = (key) => devices.reduce((total, item) => total + (Number(item && item[key]) || 0), 0);
+      return {
+        ramFree: (Number(system.ram_free) || 0) / 1073741824,
+        vramFree: sum("vram_free") / 1073741824,
+        vramTotal: sum("vram_total") / 1073741824,
+      };
+    } catch (error) {
+      return null;
+    }
+  }
+
   /** 从 /history 的 status.messages 里提取具体失败原因（节点、异常） */
   function describeFailure(entry) {
     const messages = (entry && entry.status && entry.status.messages) || [];
@@ -4493,6 +4526,13 @@ export function createStoryboardPanel(root, app) {
     );
     let done = 0;
     let lostRetries = 0;
+    const memAtStart = await serverMemory();
+    if (memAtStart) {
+      logLine(
+        `服务器内存：RAM 剩 ${memAtStart.ramFree.toFixed(1)}GB，显存 剩 ${memAtStart.vramFree.toFixed(1)}/${memAtStart.vramTotal.toFixed(1)}GB`,
+        "info"
+      );
+    }
     try {
       while (!autoStopRequested) {
         const unit = nextAutoUnit();
@@ -4601,6 +4641,24 @@ export function createStoryboardPanel(root, app) {
           `[分镜面板] ${unit.id} 完成（本次第 ${done} 镜），输出视频 ${finished.videos ? finished.videos.length : 0} 个`
         );
         setAutoStatus(`已完成 ${done} 镜，准备下一镜…`);
+        // 逐段跑长片时服务器会攒下每一镜的图片/视频张量：每段结束释放一次（不卸载模型，代价很小）
+        await releaseServerMemory();
+        const mem = await serverMemory();
+        if (mem) {
+          if (mem.ramFree < 1.5 || (mem.vramTotal > 0 && mem.vramFree < 1)) {
+            logLine(
+              `服务器内存偏低：RAM 剩 ${mem.ramFree.toFixed(1)}GB、显存 剩 ${mem.vramFree.toFixed(1)}GB，已释放缓存；继续下降就重启 ComfyUI 再续跑`,
+              "warn"
+            );
+          } else if (done % 6 === 0) {
+            logLine(
+              `已跑 ${done} 段，服务器 RAM 剩 ${mem.ramFree.toFixed(1)}GB、显存 剩 ${mem.vramFree.toFixed(1)}/${
+                mem.vramTotal.toFixed(1)
+              }GB`,
+              "info"
+            );
+          }
+        }
         await sleep(800);
       }
     } catch (error) {
