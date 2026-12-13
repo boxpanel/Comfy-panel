@@ -907,9 +907,11 @@ export function parseBindingManifest(text) {
  * 14-挂图清单.json（attach_manifest v1）：出包端已经把「段 / 镜 → 图位 → 素材文件」算好。
  * 面板只读这份 JSON，不再从中文的「素材绑定」行里猜图位。
  *
- * 返回 { version, imageLimit, assets, segments, shots, errors, warnings }
+ * 返回 { version, project, episode, imageLimit, kinds, assets, segments, shots,
+ *        missing, broken, errors, warnings }
  *   segments / shots 的值是 pictures 数组，**数组顺序就是挂图顺序**，
- *   每张图：{ index, tag, assetId, kind, name, file }
+ *   每张图：{ index, tag, assetId, kind, name, file, exists, sha1 }
+ *   broken：段号 / 镜号 → 第一条结构错误（面板直接按这条中止，不做降级）
  */
 export function parseAttachManifest(text) {
   let data = null;
@@ -932,68 +934,15 @@ export function parseAttachManifest(text) {
   const missing = Array.isArray(data.missing) ? data.missing : [];
   if (missing.length) warnings.push(`清单自报 ${missing.length} 张图缺失`);
   const imageLimit = Number(data.imageLimit) || 9;
+  const kinds = (Array.isArray(data.kinds) && data.kinds.length ? data.kinds : ["角色", "场景", "道具", "其他"]).map(
+    (item) => String(item)
+  );
+  const kindSet = new Set(kinds);
   if (Number(data.version) && Number(data.version) !== 1) {
     warnings.push(`挂图清单版本 ${data.version}，面板按 v1 读取`);
   }
 
-  const normalize = (rawPictures, label) => {
-    const pictures = [];
-    const files = new Set();
-    (Array.isArray(rawPictures) ? rawPictures : []).forEach((item, at) => {
-      const pic = item && typeof item === "object" ? item : {};
-      const file = String(pic.file || "").trim();
-      const name = String(pic.name || "").trim();
-      const assetId = String(pic.assetId || "").trim();
-      if (!file && !name && !assetId) {
-        warnings.push(`${label} 第 ${at + 1} 条没有文件名 / 素材编号，已跳过`);
-        return;
-      }
-      const index = pictures.length + 1;
-      // 数组顺序就是挂图顺序；index 只是回执，写乱了说明出包端有 bug
-      if (pic.index != null && Number(pic.index) !== index) {
-        errors.push(`${label} 第 ${index} 条写的是 index ${pic.index}，图位必须 1..N 连续`);
-      }
-      if (file && files.has(file.toLowerCase())) {
-        warnings.push(`${label} 重复挂同一张图：${file}`);
-      }
-      if (file) files.add(file.toLowerCase());
-      pictures.push({
-        index,
-        tag: String(pic.tag || `<Picture ${index}>`),
-        assetId,
-        kind: String(pic.kind || ""),
-        name,
-        file,
-      });
-    });
-    if (pictures.length > imageLimit) {
-      errors.push(`${label} 挂了 ${pictures.length} 张图，超过 ${imageLimit} 个参考位`);
-    }
-    return pictures;
-  };
-
-  const segments = {};
-  (Array.isArray(data.segments) ? data.segments : []).forEach((item) => {
-    const seg = Number(item && item.seg);
-    if (!Number.isFinite(seg) || seg < 1) {
-      warnings.push(`挂图清单里有一段没写段号，已跳过`);
-      return;
-    }
-    const key = String(seg);
-    segments[key] = normalize(item.pictures, `段 ${String(seg).padStart(2, "0")}`);
-  });
-
-  const shots = {};
-  (Array.isArray(data.shots) ? data.shots : []).forEach((item) => {
-    const shot = Number(item && item.shot);
-    if (!Number.isFinite(shot) || shot < 1) {
-      warnings.push(`挂图清单里有一镜没写镜号，已跳过`);
-      return;
-    }
-    const key = String(shot);
-    shots[key] = normalize(item.pictures, `镜 ${String(shot).padStart(2, "0")}`);
-  });
-
+  // 素材表要先读：图片的 assetId 要在这里查
   const assets = {};
   Object.entries(data.assets && typeof data.assets === "object" ? data.assets : {}).forEach(([code, info]) => {
     if (!code || !info || typeof info !== "object") return;
@@ -1003,8 +952,191 @@ export function parseAttachManifest(text) {
       file: String(info.file || ""),
     };
   });
+  const assetCodes = new Set(Object.keys(assets));
 
-  return { version: Number(data.version) || 1, imageLimit, assets, segments, shots, missing, errors, warnings };
+  const broken = {};
+  const normalize = (rawPictures, label, key) => {
+    const pictures = [];
+    const files = new Set();
+    const fail = (message) => {
+      errors.push(message);
+      if (!broken[key]) broken[key] = message;
+    };
+    (Array.isArray(rawPictures) ? rawPictures : []).forEach((item) => {
+      const pic = item && typeof item === "object" ? item : {};
+      const file = String(pic.file || "").trim();
+      const name = String(pic.name || "").trim();
+      const assetId = String(pic.assetId || "").trim();
+      const kind = String(pic.kind || "").trim();
+      const index = pictures.length + 1;
+      // 数组顺序就是挂图顺序；index 只是回执，必须严格 1..N（缺了或跳号都算清单结构错误）
+      if (pic.index == null) {
+        fail(`${label} 第 ${index} 张没有 index（图位必须写 1..N）`);
+      } else if (Number(pic.index) !== index) {
+        fail(`${label} 第 ${index} 条写的是 index ${pic.index}，图位必须 1..N 连续`);
+      }
+      if (!file) fail(`${label} 第 ${index} 张没有 file（清单必须写文件名）`);
+      if (!assetId) fail(`${label} 第 ${index} 张没有 assetId`);
+      else if (!assetCodes.has(assetId)) fail(`${label} 第 ${index} 张的素材编号 ${assetId} 不在 assets 里`);
+      if (!kind) fail(`${label} 第 ${index} 张没有 kind`);
+      else if (!kindSet.has(kind)) fail(`${label} 第 ${index} 张的类别「${kind}」不在 kinds 白名单（${kinds.join("/")}）`);
+      if (file && files.has(file.toLowerCase())) fail(`${label} 第 ${index} 张重复挂同一张图：${file}`);
+      if (file) files.add(file.toLowerCase());
+      if (!file && !name && !assetId) warnings.push(`${label} 第 ${index} 条是空图位`);
+      pictures.push({
+        index,
+        tag: String(pic.tag || `<Picture ${index}>`),
+        assetId,
+        kind,
+        name,
+        file,
+        // 出包端可选字段：exists / sha1 非空时面板会去服务器上核对
+        exists: pic.exists == null ? null : !!pic.exists,
+        sha1: typeof pic.sha1 === "string" ? pic.sha1.trim() : "",
+      });
+    });
+    if (pictures.length > imageLimit) {
+      fail(`${label} 挂了 ${pictures.length} 张图，超过 ${imageLimit} 个参考位`);
+    }
+    if (!pictures.length) fail(`${label} 没有任何图片`);
+    return pictures;
+  };
+
+  const segments = {};
+  // 段 → 段头声明的全局镜号（对照镜头区间用；pictures 数组里不带它，避免 JSON 持久化丢属性）
+  const segmentShots = {};
+  (Array.isArray(data.segments) ? data.segments : []).forEach((item) => {
+    const seg = Number(item && item.seg);
+    if (!Number.isFinite(seg) || seg < 1) {
+      errors.push("挂图清单里有一段没写段号，已跳过");
+      return;
+    }
+    const key = String(seg);
+    segments[key] = normalize(item.pictures, `段 ${String(seg).padStart(2, "0")}`, key);
+    segmentShots[key] = (Array.isArray(item.shots) ? item.shots : [])
+      .map(Number)
+      .filter((no) => Number.isFinite(no) && no > 0);
+  });
+
+  const shots = {};
+  (Array.isArray(data.shots) ? data.shots : []).forEach((item) => {
+    const shot = Number(item && item.shot);
+    if (!Number.isFinite(shot) || shot < 1) {
+      errors.push("挂图清单里有一镜没写镜号，已跳过");
+      return;
+    }
+    const key = String(shot);
+    shots[key] = normalize(item.pictures, `镜 ${String(shot).padStart(2, "0")}`, key);
+  });
+
+  return {
+    version: Number(data.version) || 1,
+    project: String(data.project || ""),
+    episode: Number(data.episode) || 0,
+    imageLimit,
+    kinds,
+    assets,
+    segments,
+    segmentShots,
+    shots,
+    missing,
+    broken,
+    errors,
+    warnings,
+  };
+}
+
+/**
+ * 挂图清单的一张图 → 素材库文件。严格按 file 名找，只容忍扩展名不同（.png / .PNG / .jpg），
+ * 不按素材编号换图——清单写的是哪一张，就必须挂哪一张。
+ */
+export function findPictureEntry(pic, entries) {
+  const file = String((pic && pic.file) || "").trim().toLowerCase();
+  if (!file) return null;
+  const list = Array.isArray(entries) ? entries : [];
+  const exact = list.find((entry) => entry && entry.image && String(entry.name).toLowerCase() === file);
+  if (exact) return exact;
+  const stem = file.replace(/\.[^./]+$/, "");
+  return (
+    list.find(
+      (entry) => entry && entry.image && String(entry.name).toLowerCase().replace(/\.[^./]+$/, "") === stem
+    ) || null
+  );
+}
+
+/**
+ * 13b 文本与 14 清单是不是同一包：段数、段镜头区间（全局编号）、段内图位顺序。
+ * issues 非空 = 混包 / 错位：自动模式阻断，按清单挂图也阻断。
+ */
+export function checkAttachAgainstDoc(doc, manifest) {
+  const issues = [];
+  if (!doc || !Array.isArray(doc.units) || !doc.units.length) {
+    return { ok: false, issues: ["还没有导入分镜文本"] };
+  }
+  if (!manifest) return { ok: false, issues: ["没有 14 挂图清单"] };
+  const units = doc.units;
+  const segUnits = units.filter((unit) => unit.segment);
+  const shotUnits = units.filter((unit) => !unit.segment);
+  const segKeys =
+    manifest.segments && typeof manifest.segments === "object" ? Object.keys(manifest.segments) : [];
+  const shotKeys = manifest.shots && typeof manifest.shots === "object" ? Object.keys(manifest.shots) : [];
+
+  if (segUnits.length) {
+    if (!segKeys.length) {
+      issues.push("文本是分段投喂（有段号），14 清单没有 segments（可能混了别的包）");
+      return { ok: false, issues };
+    }
+    if (segUnits.length !== segKeys.length) {
+      issues.push(`段数不一致：13b ${segUnits.length} 段 / 14 ${segKeys.length} 段`);
+    }
+    segUnits.forEach((unit) => {
+      const key = String(Number(unit.segment));
+      const pics = manifest.segments[key];
+      if (!Array.isArray(pics)) {
+        issues.push(`14 清单没有段 ${unit.segment}（文本 / 清单错位）`);
+        return;
+      }
+      // 段镜头区间用全局镜号比；14 里单镜段可能把同一镜写两遍，按集合算
+      const docShots = [...new Set((unit.shotNumbers || []).map(Number))].filter((no) => no > 0).sort((a, b) => a - b);
+      const declared = (manifest.segmentShots && manifest.segmentShots[key]) || [];
+      const manShots = [...new Set(declared.map(Number))].filter((no) => no > 0).sort((a, b) => a - b);
+      if (docShots.join(",") !== manShots.join(",")) {
+        issues.push(
+          `段 ${unit.segment} 镜头区间不一致：13b ${docShots.join("—") || "-"} / 14 ${manShots.join("—") || "-"}`
+        );
+      }
+      const binds = Array.isArray(unit.assetBindings) ? unit.assetBindings : [];
+      if (binds.length && binds.length !== pics.length) {
+        issues.push(`段 ${unit.segment} 图数不一致：13b ${binds.length} / 14 ${pics.length}`);
+        return;
+      }
+      // 13b 的绑定行有时只写名字（没有编号），有编号的才逐位对
+      const mismatched = binds.findIndex((bind, index) => {
+        const code = String((bind && bind.code) || "").toUpperCase();
+        const mid = String((pics[index] && pics[index].assetId) || "").toUpperCase();
+        return !!code && code !== mid;
+      });
+      if (mismatched >= 0) {
+        issues.push(
+          `段 ${unit.segment} 第 ${mismatched + 1} 张图位顺序不一致：13b ${binds[mismatched].code} / 14 ${pics[mismatched].assetId}`
+        );
+      }
+    });
+  } else if (shotUnits.length) {
+    if (!shotKeys.length) {
+      issues.push("文本是单镜稿，14 清单没有 shots（可能混了别的包）");
+      return { ok: false, issues };
+    }
+    if (segKeys.length) issues.push("14 清单带 segments，但文本是单镜稿（混包）");
+    const docShots = new Set();
+    shotUnits.forEach((unit) => (unit.shotNumbers || []).forEach((no) => docShots.add(Number(no))));
+    const manShots = new Set(shotKeys.map(Number));
+    const absent = [...docShots].filter((no) => !manShots.has(no)).sort((a, b) => a - b);
+    if (absent.length) {
+      issues.push(`14 清单缺镜：${absent.slice(0, 6).join("、")}${absent.length > 6 ? "…" : ""}`);
+    }
+  }
+  return { ok: issues.length === 0, issues };
 }
 
 /** 分段投喂自检：段头镜数 / 切点 / 结尾时间 / 台词留白 / Subject 定义 / 保留分析 / 图位 / 帧秒自洽 */

@@ -5,7 +5,7 @@
 const TEXT_WIDGETS = ["text", "prompt", "string"];
 
 /** 桥接模块构建号：面板徽标里一起显示，用来确认浏览器加载的是新代码 */
-export const BRIDGE_BUILD = "20261213a";
+export const BRIDGE_BUILD = "20261213b";
 
 /** 只返回真正参与执行的工作流节点（排除静音 mode 2 与旁路 mode 4） */
 export function getNodes(app) {
@@ -815,6 +815,40 @@ export function referenceImageSlots(app) {
   return slots.sort((a, b) => a.index - b.index);
 }
 
+/**
+ * 参考位回读（纯函数，便于单测）：expectedNames 是逐位应挂的文件名，slots 是画布实况
+ * [{ index, value, mode }]（mode 为 null 表示这一位没接加载窗口）。
+ * 返回 [{ index, kind: missing|value|mode|residual|idle, actual, expected }]
+ */
+export function compareReferenceSlots(expectedNames, slots) {
+  const expected = Array.isArray(expectedNames) ? expectedNames : [];
+  const list = Array.isArray(slots) ? slots : [];
+  const problems = [];
+  expected.forEach((name, index) => {
+    const slot = list.find((item) => item && Number(item.index) === index);
+    if (!slot) {
+      problems.push({ index, kind: "missing", actual: "", expected: name });
+      return;
+    }
+    if (String(slot.value || "") !== String(name || "")) {
+      problems.push({ index, kind: "value", actual: String(slot.value || ""), expected: String(name || "") });
+    } else if (slot.mode !== 0) {
+      problems.push({ index, kind: "mode", actual: String(slot.mode), expected: "0" });
+    }
+  });
+  // 第 N+1..9 位必须是空的 + 已 Bypass（没接加载窗口的位没有 mode，跳过）
+  list.forEach((slot) => {
+    if (!slot || Number(slot.index) < expected.length) return;
+    if (String(slot.value || "")) {
+      problems.push({ index: Number(slot.index), kind: "residual", actual: String(slot.value), expected: "" });
+    }
+    if (slot.mode != null && slot.mode !== 4) {
+      problems.push({ index: Number(slot.index), kind: "idle", actual: String(slot.mode), expected: "4" });
+    }
+  });
+  return problems;
+}
+
 /** 参考输入在当前节点上的索引（动态输入会被前端收起/重排，不能缓存旧索引） */
 export function referenceInputSlot(node, name) {
   if (!node || !Array.isArray(node.inputs)) return -1;
@@ -883,10 +917,19 @@ export function purgeStrayReferenceImages(app, keepNodes = []) {
     if (loader) keep.add(String(loader.id));
   });
   const entry = findImageEntry(app);
-  if (entry && entry.kind === "loader") keep.add(String(entry.node.id));
+  if (entry && entry.kind === "loader") {
+    // 只有真接着输入口的才算首帧入口；空闲窗口本身可能就是上一镜留下的游离节点
+    const output = Array.isArray(entry.node.outputs) ? entry.node.outputs[0] : null;
+    const links = (output && Array.isArray(output.links) ? output.links : []) || [];
+    if (links.length) keep.add(String(entry.node.id));
+  } else if (entry && entry.kind === "input") {
+    const loader = followInput(app, entry.node, entry.input.name);
+    if (loader) keep.add(String(loader.id));
+  }
 
   let cleared = 0;
   let bypassed = 0;
+  const nodes = [];
   for (const node of getAllNodes(app)) {
     if (node.mode === 2) continue;
     if (keep.has(String(node.id))) continue;
@@ -901,10 +944,12 @@ export function purgeStrayReferenceImages(app, keepNodes = []) {
       const hasImage = !!String(widget.value || "").trim();
       if (!hasImage && node.mode === 4) continue;
       if (hasImage) {
+        nodes.push({ id: node.id, type: "加载图像", image: String(widget.value || "") });
         widget.value = "";
         cleared += 1;
       }
       if (node.mode !== 4) {
+        if (!hasImage) nodes.push({ id: node.id, type: "加载图像", image: "" });
         node.mode = 4;
         bypassed += 1;
       }
@@ -919,18 +964,20 @@ export function purgeStrayReferenceImages(app, keepNodes = []) {
     // 只清面板建过的参考图节点，工作流自带的 Tagged Picture 不动
     if (!props.sbReference && !cut) continue;
     if (loader && !keep.has(String(loader.id)) && image && String(image.value || "").trim()) {
+      nodes.push({ id: node.id, type: "参考图节点", image: String(image.value || "") });
       image.value = "";
       loader.mode = 4;
       markDirty(app, loader);
       cleared += 1;
     }
     if (node.mode !== 4) {
+      nodes.push({ id: node.id, type: "参考图节点", image: "" });
       node.mode = 4;
       bypassed += 1;
       markDirty(app, node);
     }
   }
-  return { cleared, bypassed };
+  return { cleared, bypassed, nodes };
 }
 
 /** 把已经直连参考条件的素材改接成「加载图 → 规则桥 → Ref2V」；桥到 Ref2V 始终连着 */

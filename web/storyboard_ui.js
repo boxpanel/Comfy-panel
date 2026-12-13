@@ -5,9 +5,11 @@
 import { api } from "../../scripts/api.js";
 import {
   buildPrompt,
+  checkAttachAgainstDoc,
   cloneTierDefaults,
   extractAssetCodes,
   extractUnitIds,
+  findPictureEntry,
   parseAnyStoryboard,
   parseAssetNames,
   parseAttachManifest,
@@ -18,7 +20,7 @@ import {
   resolveAudioRefs,
   resolveBindingAssets,
   summarize,
-} from "./storyboard_parser.js?v=20261213a";
+} from "./storyboard_parser.js?v=20261213b";
 import {
   applyUnitParams,
   autoDetectTargets,
@@ -28,6 +30,7 @@ import {
   clearPictureSlotsFrom,
   clearReferenceSlot,
   clearVideoSlotsFrom,
+  compareReferenceSlots,
   defaultReferenceTag,
   describeImageEntry,
   detectModelProfile,
@@ -78,13 +81,13 @@ import {
   writePlanPromptPrefix,
   writeRuleBridgeText,
   writeH3Shot,
-} from "./storyboard_bridge.js?v=20261213a";
+} from "./storyboard_bridge.js?v=20261213b";
 
 const STORAGE_KEY = "comfy.storyboard.panel.v1";
 const SETTINGS_REV = 3;
 // 面板版本号以插件 __version__ 为准，打开面板时从 /storyboard/version 取；
 // 下面的值只是后端接口不可用时（旧后端 / zip 安装）的占位
-let PANEL_VERSION = `v0.53.76 · 接点 · ${BRIDGE_BUILD}`;
+let PANEL_VERSION = `v0.53.77 · 接点 · ${BRIDGE_BUILD}`;
 const DRAFT_STEPS = 6;
 // 原生 Ref2V 没有 H3 计划节点，草稿靠降像素档：0.25MP 约等于 640×360
 const DRAFT_MEGAPIXELS = 0.25;
@@ -512,6 +515,10 @@ function loadState() {
       saved.continuitySegments && typeof saved.continuitySegments === "object" ? saved.continuitySegments : {},
     // 14-挂图清单.json（出包端算好的「段 / 镜 → 图位 → 素材文件」），刷新后照旧挂图
     attach: saved.attach && typeof saved.attach === "object" ? saved.attach : null,
+    // 13b 与 14 的对照结论（段数 / 镜头区间 / 图位顺序）；非空 = 混包或错位，禁止按清单挂图
+    attachIssues: Array.isArray(saved.attachIssues) ? saved.attachIssues : [],
+    // 缺 14 时按素材编号挂过图的单元：卡片标红「未校验」
+    unverified: saved.unverified && typeof saved.unverified === "object" ? saved.unverified : {},
     draftBase:
       saved.draftBase &&
       typeof saved.draftBase === "object" &&
@@ -581,6 +588,8 @@ const libraryStore = loadLibraryStore();
 const fileHandles = new Map();
 /** 本次会话已经确认过「在 ComfyUI input 里」的文件名，避免每次应用都发 HEAD */
 const verifiedInput = new Set();
+/** 服务器 input 文件的 SHA-1 缓存：14 清单给了 sha1 时用来核对是不是同一张图 */
+const sha1Cache = new Map();
 let librarySync = null; // { total, done, uploaded, failed, running }
 let libraryListener = () => {};
 
@@ -621,6 +630,21 @@ export function createStoryboardPanel(root, app) {
       if (state.continuitySegments[unit.id]) unit.continuityFromPrev = true;
     });
     applyStoredUnitAssets();
+    // 旧版面板存下来的挂图清单没有 broken / segmentShots：对照不了，直接作废
+    if (state.attach && (!state.attach.segmentShots || !state.attach.broken)) {
+      state.attach = null;
+      state.attachIssues = [];
+      state.log.push({
+        at: Date.now(),
+        kind: "warn",
+        text: "旧版面板存的 14 挂图清单缺少段镜头对照字段，已作废：请把 13 + 14 重新多选导入一次",
+      });
+      if (state.log.length > 200) state.log.splice(0, state.log.length - 200);
+    }
+    // 清单和文本的对照结论按当前文本重算（文本可能换过，但清单不变）
+    if (state.attach) {
+      state.attachIssues = checkAttachAgainstDoc(state.doc, state.attach).issues;
+    }
     // 载入诊断：整份分镜一个素材编号都没有时，把原因写进日志，免得只看到「本批素材 0 行」
     const units = state.doc.units || [];
     if (units.length && units.every((unit) => !(unit.assets || []).length)) {
@@ -941,6 +965,8 @@ export function createStoryboardPanel(root, app) {
                 )
               : {},
           attach: state.attach || null,
+          attachIssues: state.attachIssues || [],
+          unverified: state.unverified || {},
           draftBase: state.draftBase,
           quality: state.quality,
           selected: state.selected,
@@ -1250,29 +1276,68 @@ export function createStoryboardPanel(root, app) {
     });
   }
 
-  /** 本镜要用的参考音频：先按素材列顺序，再按音色绑定（V-xx），最后按镜号命中 */
+  /** 本镜要用的参考音频：先按素材列顺序，再按音色绑定（编号或说话人名），最后按镜号命中 */
   function unitAudioPicks(unit) {
     const picks = [];
     const seen = new Set();
+    const library = libraryFiles();
+    const push = (entry, code = "") => {
+      if (!entry || seen.has(entry.path)) return;
+      seen.add(entry.path);
+      picks.push({ code, entry });
+    };
     // 六段式单元包把音色写在「- 音色绑定：」里（V-01 这类编号），不在素材列
     const codes = [
       ...(unit.assets || []),
       ...((unit.audioRefs || []).map((item) => item.code).filter(Boolean)),
     ];
     for (const code of codes) {
-      for (const entry of libraryFiles()) {
-        if (!entry.audio || seen.has(entry.path)) continue;
-        if (!entryHasCode(entry, code)) continue;
-        seen.add(entry.path);
-        picks.push({ code, entry });
-      }
+      library.filter((entry) => entry.audio && entryHasCode(entry, code)).forEach((entry) => push(entry, code));
     }
-    for (const entry of libraryFiles()) {
-      if (!entry.audio || seen.has(entry.path)) continue;
-      if (!(entry.units || []).includes(unit.id)) continue;
-      seen.add(entry.path);
-      picks.push({ code: (entry.codes || [])[0] || "", entry });
-    }
+    // 新包音色绑定只写说话人名（`<Audio 1> S1 佩吉太太`）：按名字找 `<名字>_voice.wav`。
+    // 名字常是简称（约翰 / 父亲灵体）：先按文件名对，对不上再用素材中文名找到角色全名再对
+    const normAudio = (value) =>
+      String(value || "")
+        .replace(/\.\w+$/, "")
+        .replace(/_(voice|vocal|音色|台词|对白|配音|speech)$/i, "")
+        .replace(/[的·\s]/g, "");
+    const voiceEntries = library
+      .filter((entry) => entry.audio)
+      .map((entry) => ({ entry, key: normAudio(entry.name) }));
+    const pickVoice = (name) => {
+      const key = normAudio(name);
+      if (!key) return null;
+      const exact = voiceEntries.filter((item) => item.key === key);
+      if (exact.length) return exact.length === 1 ? exact[0].entry : null;
+      if (key.length < 2) return null;
+      const byName = voiceEntries.filter((item) => {
+        const shorter = Math.min(item.key.length, key.length);
+        return shorter >= 3 && (item.key.includes(key) || key.includes(item.key));
+      });
+      if (byName.length) return byName.length === 1 ? byName[0].entry : null;
+      // 简称 → 素材表里的角色全名（唯一命中时才算）
+      const codes = Object.keys((state.doc && state.doc.assetNames) || {}).filter((code) =>
+        normAudio(assetName(code)).includes(key)
+      );
+      if (codes.length !== 1) return null;
+      const assetKey = normAudio(assetName(codes[0]));
+      const byAsset = voiceEntries.filter((item) => {
+        const shorter = Math.min(item.key.length, assetKey.length);
+        return shorter >= 3 && (item.key.includes(assetKey) || assetKey.includes(item.key));
+      });
+      return byAsset.length === 1 ? byAsset[0].entry : null;
+    };
+    (unit.audioRefs || []).forEach((ref) => {
+      const name = String((ref && ref.name) || "").trim();
+      if (!name) return;
+      const hit = pickVoice(name);
+      if (hit && !seen.has(hit.path)) push(hit, ref.code || "");
+    });
+    // 最后才按镜号命中
+    library.forEach((entry) => {
+      if (!entry.audio || seen.has(entry.path)) return;
+      if ((entry.units || []).includes(unit.id)) push(entry, (entry.codes || [])[0] || "");
+    });
     return picks;
   }
 
@@ -2320,8 +2385,18 @@ export function createStoryboardPanel(root, app) {
   async function applyReferenceImagesToUnit(unit, slots) {
     let list = slots || referenceImageSlots(app);
     if (!list.length) return { ok: true, message: "工作流里没有 Ref2V 参考位（Picture）" };
+    // 13 与 14 对不上（混包 / 错位）：不许按清单挂图，也不许退回猜
+    if (state.attach && state.attachIssues && state.attachIssues.length) {
+      return {
+        ok: false,
+        message: `13 与 14 不是同一包：${state.attachIssues.slice(0, 2).join("；")}${
+          state.attachIssues.length > 2 ? "…" : ""
+        }；整包重新导入 13 + 14`,
+      };
+    }
     // 有 14 挂图清单就照表挂：数组顺序就是挂图顺序，张数以清单为准
     const plan = unitPicturePicks(unit);
+    if (plan.blocked) return { ok: false, message: plan.blocked };
     if (plan.missing.length) {
       const holes = plan.missing
         .map((item) => `第 ${item.picture} 张缺图 ${item.file || item.code || "（清单没写文件名）"}`)
@@ -2369,18 +2444,20 @@ export function createStoryboardPanel(root, app) {
     if (!stale && referenceSlotsMatch(list, picks)) {
       // 已就位也要清一遍游残留：上一镜的游离加载窗口不能留图
       const keptLoaders = list.slice(0, picks.length).map((slot) => slot.loader);
-      purgeStrayReferenceImages(app, keptLoaders.filter(Boolean));
-      const mismatches = verifyReferenceSlots(picks);
+      logPurged(purgeStrayReferenceImages(app, keptLoaders.filter(Boolean)));
+      const mismatches = await verifyReferenceSlots(picks);
       if (mismatches.length) {
         return { ok: false, message: `回读不一致：${mismatches.slice(0, 3).join("；")}；已中止，请检查素材库` };
       }
       const mapping = pictureMapping(picks);
       if (picks.length) logLine(`挂图 ${unit.id}：${mapping}`, "info");
+      const parts = [];
+      markPictureVerify(unit, plan.manifest, parts);
       return {
         ok: true,
-        message: picks.length
-          ? `本镜素材 ${picks.length} 张已在参考位里，未重复加载`
-          : noPickMessage(unit),
+        message: [picks.length ? `本镜素材 ${picks.length} 张已在参考位里，未重复加载` : noPickMessage(unit), ...parts]
+          .filter(Boolean)
+          .join("；"),
       };
     }
     // 记住每个位置原来接的加载窗口，写入时原地复用（不新增窗口）
@@ -2453,9 +2530,10 @@ export function createStoryboardPanel(root, app) {
       .map((slot) => slot.loader)
       .filter(Boolean);
     const purged = purgeStrayReferenceImages(app, keptLoaders);
+    logPurged(purged);
     const idle = pruneIdleLoaders(app);
-    // 提交前回读：9 个参考位逐位核对，和清单不一致就不许排队
-    const mismatches = verifyReferenceSlots(picks);
+    // 提交前回读：9 个参考位逐位核对（清单给了 sha1 再比 sha1），和清单不一致就不许排队
+    const mismatches = await verifyReferenceSlots(picks);
     if (kept) parts.push(`沿用 ${kept} 张`);
     const written = filled - kept;
     if (written) parts.push(`写入 ${written} 张`);
@@ -2476,33 +2554,59 @@ export function createStoryboardPanel(root, app) {
       return { ok: false, message: parts.join("；") };
     }
     if (picks.length) logLine(`挂图 ${unit.id}：${pictureMapping(picks)}`, "info");
+    markPictureVerify(unit, plan.manifest, parts);
     return { ok: filled > 0 || !picks.length, message: parts.join("；") };
   }
 
-  /** 参考位回读：逐位核对文件名，和清单不一致就不许排队 */
-  function verifyReferenceSlots(picks) {
-    const slots = referenceImageSlots(app);
-    const problems = [];
-    picks.forEach((pick, index) => {
-      const slot = slots.find((item) => item.index === index);
-      const expected = pick.entry.uploadedName || pick.entry.name;
-      if (!slot) {
-        problems.push(`第 ${index + 1} 位没有参考位`);
-        return;
-      }
-      const actual = slotValue(slot);
-      if (actual !== expected) {
-        problems.push(`第 ${index + 1} 位是「${actual || "空"}」，应为「${expected}」`);
-      } else if (!slot.loader || slot.loader.mode !== 0) {
-        problems.push(`第 ${index + 1} 位的加载窗口没启用`);
-      }
+  /** 缺 14 时按素材编号挂的图：卡片标红「未校验」；有清单校验通过就清掉 */
+  function markPictureVerify(unit, manifest, parts) {
+    if (manifest) {
+      if (state.unverified[unit.id]) delete state.unverified[unit.id];
+    } else {
+      state.unverified[unit.id] = Date.now();
+      parts.push("未校验：缺 14 挂图清单，图位按素材编号猜的");
+    }
+    persist();
+  }
+
+  /** 清理游离参考图节点的日志（节点号 / 类型 / 原图） */
+  function logPurged(purged) {
+    if (!purged || !Array.isArray(purged.nodes) || !purged.nodes.length) return;
+    const head = purged.nodes
+      .slice(0, 4)
+      .map((item) => `#${item.id} ${item.type}${item.image ? `（${item.image}）` : ""}`);
+    logLine(
+      `清理游离参考图 ${purged.nodes.length} 个：${head.join("、")}${purged.nodes.length > 4 ? "…" : ""}（已清图并 Bypass）`,
+      "info"
+    );
+  }
+
+  /** 参考位回读：逐位核对文件名（清单给了 sha1 再比服务器文件的 sha1），不一致就不许排队 */
+  async function verifyReferenceSlots(picks) {
+    const slots = referenceImageSlots(app).map((slot) => ({
+      index: slot.index,
+      value: slotValue(slot),
+      mode: slot.loader ? slot.loader.mode : null,
+    }));
+    const expected = picks.map((pick) => pick.entry.uploadedName || pick.entry.name);
+    const problems = compareReferenceSlots(expected, slots).map((item) => {
+      if (item.kind === "missing") return `第 ${item.index + 1} 位没有参考位`;
+      if (item.kind === "value") return `第 ${item.index + 1} 位是「${item.actual || "空"}」，应为「${item.expected}」`;
+      if (item.kind === "mode") return `第 ${item.index + 1} 位的加载窗口没启用`;
+      if (item.kind === "residual") return `第 ${item.index + 1} 位残留「${item.actual}」`;
+      return `第 ${item.index + 1} 位加载窗口没停用`;
     });
-    // 第 N+1..9 位必须是空的 + 已 Bypass
-    slots.forEach((slot) => {
-      if (slot.index < picks.length) return;
-      if (slotValue(slot)) problems.push(`第 ${slot.index + 1} 位残留「${slotValue(slot)}」`);
-      if (slot.loader && slot.loader.mode !== 4) problems.push(`第 ${slot.index + 1} 位加载窗口没停用`);
-    });
+    // 清单给了 sha1 的图才去服务器上算（同名文件缓存一次）；抠图后的 _cut.png 内容必然不同，不比
+    for (let index = 0; index < picks.length; index += 1) {
+      const pick = picks[index];
+      if (!pick.sha1) continue;
+      const name = pick.entry.uploadedName || pick.entry.name;
+      if (/_cut\.png$/i.test(name)) continue;
+      const actual = await serverFileSha1(name);
+      if (actual && actual.toLowerCase() !== String(pick.sha1).toLowerCase()) {
+        problems.push(`第 ${index + 1} 位 sha1 不一致：服务器上的 ${name} 与清单不是同一张`);
+      }
+    }
     return problems;
   }
 
@@ -3340,6 +3444,31 @@ export function createStoryboardPanel(root, app) {
     }
   }
 
+  /** 服务器 input 里某个文件的 SHA-1（14 清单给了 sha1 时用来核对是不是同一张图）；拿不到返回空串 */
+  async function serverFileSha1(name) {
+    if (!name) return "";
+    if (sha1Cache.has(name)) return sha1Cache.get(name);
+    if (!(typeof crypto !== "undefined" && crypto.subtle && typeof crypto.subtle.digest === "function")) return "";
+    try {
+      const query = new URLSearchParams({ filename: name, type: "input", subfolder: "" });
+      const route = `/view?${query.toString()}`;
+      const response =
+        typeof api.fetchApi === "function"
+          ? await api.fetchApi(route, { cache: "no-store" })
+          : await fetch(typeof api.apiURL === "function" ? api.apiURL(route) : route, { cache: "no-store" });
+      if (!response.ok) return "";
+      const buffer = await response.arrayBuffer();
+      const digest = await crypto.subtle.digest("SHA-1", buffer);
+      const hex = Array.from(new Uint8Array(digest))
+        .map((byte) => byte.toString(16).padStart(2, "0"))
+        .join("");
+      sha1Cache.set(name, hex);
+      return hex;
+    } catch (error) {
+      return "";
+    }
+  }
+
   /** localStorage 里存的 uploadedName 可能来自上一个容器 / 上一次会话：复用前先确认文件还在 */
   async function reusableInputName(name, size = null) {
     if (!name) return false;
@@ -3404,6 +3533,7 @@ export function createStoryboardPanel(root, app) {
       entry.uploadedName = name;
       entry.uploadError = "";
       verifiedInput.add(name);
+      sha1Cache.delete(name);
       if (persistNow) {
         saveLibraryStore();
         persist();
@@ -3598,6 +3728,7 @@ export function createStoryboardPanel(root, app) {
     const expanded = !!state.expanded[unit.id];
     const applied = !!state.applied[unit.id];
     const stale = !applied && !!state.stale[unit.id];
+    const unverified = !!state.unverified[unit.id];
     const verdict = state.verdict[unit.id] === "pass" || state.verdict[unit.id] === "fail" ? state.verdict[unit.id] : "";
     const shot = state.videos[unit.id];
     const verdictLabel = verdict === "pass" ? "合格" : verdict === "fail" ? "不合格" : "待检";
@@ -3663,6 +3794,11 @@ export function createStoryboardPanel(root, app) {
             fight.on ? "开" : "关"
           }（${fight.manual ? "手动" : fight.autoOff ? "自动已关" : "按分镜自动"}），点击切换">武打${fight.manual ? "·手动" : ""}</span>
           <span class="sb-joint ${joint}" title="接点：${JOINT_LABEL[joint]} · ${JOINT_HINT[joint]}">${JOINT_LABEL[joint]}</span>
+          ${
+            unverified
+              ? `<span class="sb-joint hard" title="缺 14 挂图清单：图位按素材编号猜的，未与清单校验">未校验</span>`
+              : ""
+          }
           <span class="sb-verdict ${verdict}" data-act="verdict" title="验收：点击切换 待检 → 合格 → 不合格">${verdictLabel}</span>
           <span class="sb-check" title="${stale ? "上游改动过，这一段需要重跑" : applied ? "已应用" : ""}">${
             applied ? "✓" : stale ? "⟳" : ""
@@ -4574,9 +4710,13 @@ export function createStoryboardPanel(root, app) {
       });
       ids.add(unit.id);
     }
+    // 参考音频按说话人名对（新包没有 V-xx 编号）：这些文件也要能上传
+    const audioPicks = new Set();
+    state.doc.units.forEach((unit) => unitAudioPicks(unit).forEach((pick) => audioPicks.add(pick.entry)));
     const candidates = libraryFiles().filter((entry) => {
       if (!(entry.image || entry.audio)) return false;
       if (entry.uploadedName || fileHandles.has(entry.path)) return false;
+      if (audioPicks.has(entry)) return true;
       const byCode = (entry.codes || []).some((code) => codes.has(canonicalCode(code)));
       const byUnit = (entry.units || []).some((id) => ids.has(id));
       const byFile = files.has(String(entry.name || "").toLowerCase());
@@ -4615,9 +4755,10 @@ export function createStoryboardPanel(root, app) {
   }
 
   /** 提交前回读：当前单元按清单该挂的图，和画布上的参考位逐位比对 */
-  function verifyCurrentPictures(unit) {
+  async function verifyCurrentPictures(unit) {
     if (!referenceImageSlots(app).length) return [];
     const plan = unitPicturePicks(unit);
+    if (plan.blocked) return [plan.blocked];
     if (plan.missing.length) {
       return plan.missing.map((item) => `第 ${item.picture} 张缺图 ${item.file || item.code}`);
     }
@@ -4632,7 +4773,44 @@ export function createStoryboardPanel(root, app) {
       return;
     }
     if (autoRunning) return;
+    // 要往 Ref2V 参考位挂图就必须带 14：缺清单时图位只能猜，不能批量跑
+    if (!state.attach && referenceImageSlots(app).length) {
+      const reason =
+        "自动模式未开始：缺 14-挂图清单.json，参考位无法逐位校验。请把 14 和 13（或 05）一起多选导入（手动单镜仍可应用，但会标「未校验」）。";
+      if (el.auto) el.auto.checked = false;
+      setAutoStatus(reason);
+      logLine(reason, "err");
+      toast("缺 14-挂图清单.json：全自动不可用，请整包导入", "err");
+      return;
+    }
+    // 13 与 14 对不上（混包 / 错位）：整批都不许跑
+    if (state.attach && state.attachIssues && state.attachIssues.length) {
+      const reason = `自动模式未开始：13 与 14 不是同一包（${state.attachIssues
+        .slice(0, 3)
+        .join("；")}${state.attachIssues.length > 3 ? "…" : ""}）。整包重新导入 13 + 14。`;
+      if (el.auto) el.auto.checked = false;
+      setAutoStatus(reason);
+      logLine(reason, "err");
+      toast("13 与 14 不是同一包，已阻止全自动", "err");
+      return;
+    }
     const scope = autoScope();
+    // 清单里没有这一单元 / 这一单元结构有错：开跑前先点出来
+    const blocked = [];
+    scope.units.forEach((unit) => {
+      const plan = unitPicturePicks(unit);
+      if (plan.blocked) blocked.push(`${unit.id}：${plan.blocked}`);
+    });
+    if (blocked.length) {
+      const reason = `自动模式未开始：${blocked.length} 个单元在 14 清单里挂不上（${blocked.slice(0, 2).join("；")}${
+        blocked.length > 2 ? "…" : ""
+      }）。修好清单或取消勾选这些单元再跑。`;
+      if (el.auto) el.auto.checked = false;
+      setAutoStatus(reason);
+      logLine(reason, "err");
+      toast("14 清单与文本对不上，已阻止全自动", "err");
+      return;
+    }
     // 14 挂图清单里有对不上的图：开了也挂不全，先停
     const holes = missingManifestPictures(scope.units);
     if (holes.length) {
@@ -4700,7 +4878,7 @@ export function createStoryboardPanel(root, app) {
         if (card) card.scrollIntoView({ block: "nearest", behavior: "smooth" });
         if (autoStopRequested) break;
         // 提交前回读参考位：和挂图清单不一致就不排队（不许带着上一镜的图去生成）
-        const pictureProblems = verifyCurrentPictures(unit);
+        const pictureProblems = await verifyCurrentPictures(unit);
         if (pictureProblems.length) {
           const reason = `参考位回读不一致：${pictureProblems.slice(0, 3).join("；")}`;
           setCardMessage(unit, reason, "err");
@@ -4901,6 +5079,8 @@ export function createStoryboardPanel(root, app) {
     state.assetExtra = {};
     // 上一包的 14 挂图清单（段 / 镜号）也不再适用：整包导入时下面会重新读
     state.attach = null;
+    state.attachIssues = [];
+    state.unverified = {};
     // 新文档导入后总清单全部重新勾选
     state.selected = {};
     const docIds = new Set(state.doc.units.map((unit) => unit.id));
@@ -5285,6 +5465,11 @@ export function createStoryboardPanel(root, app) {
       return 0;
     }
     state.attach = manifest;
+    // 13b ↔ 14 是不是同一包：段数 / 段镜头区间 / 段内图位顺序，任何一条不符都禁止按清单挂图
+    const check = checkAttachAgainstDoc(state.doc, manifest);
+    state.attachIssues = check.issues;
+    // 清单到了，之前「缺 14 未校验」的标记全部作废
+    state.unverified = {};
     // 清单里的「编号 → 名称」并进素材表：卡片和日志用中文名，孤儿图位也能反查
     if (state.doc) {
       const names = state.doc.assetNames || {};
@@ -5300,8 +5485,19 @@ export function createStoryboardPanel(root, app) {
     const shots = Object.keys(manifest.shots || {}).length;
     const lists = Object.values(manifest.segments || {});
     const pics = (lists.length ? lists : Object.values(manifest.shots || {})).reduce((sum, list) => sum + list.length, 0);
-    logLine(`已读入 14 挂图清单：${segs} 段 / ${shots} 镜 / ${pics} 张图（按清单顺序挂图，不再按素材编号猜）`, "ok");
-    if (state.doc && state.doc.units.length) {
+    const who = [manifest.project, manifest.episode ? `第 ${manifest.episode} 集` : ""].filter(Boolean).join(" · ");
+    logLine(
+      `已读入 14 挂图清单${who ? `（${who}）` : ""}：${segs} 段 / ${shots} 镜 / ${pics} 张图（按清单顺序挂图，不再按素材编号猜）`,
+      "ok"
+    );
+    if (state.attachIssues.length) {
+      logLine(
+        `13 与 14 对不上，已禁止按清单挂图（${state.attachIssues.length} 处）：${state.attachIssues
+          .slice(0, 3)
+          .join("；")}${state.attachIssues.length > 3 ? "…" : ""}`,
+        "err"
+      );
+    } else if (state.doc && state.doc.units.length) {
       const uncovered = state.doc.units.filter((unit) => !manifestPictures(unit));
       if (uncovered.length) {
         logLine(
@@ -5313,7 +5509,10 @@ export function createStoryboardPanel(root, app) {
       }
     }
     if (manifest.errors.length) {
-      logLine(`挂图清单有 ${manifest.errors.length} 处结构问题：${manifest.errors.slice(0, 3).join("；")}`, "err");
+      logLine(
+        `14 清单有 ${manifest.errors.length} 处结构问题（对应段会拒绝挂图）：${manifest.errors.slice(0, 3).join("；")}`,
+        "err"
+      );
     }
     if (manifest.warnings.length) {
       logLine(
@@ -5349,48 +5548,52 @@ export function createStoryboardPanel(root, app) {
     return null;
   }
 
-  /** 挂图清单里的一张图 → 素材库条目：清单写的文件名就是准的，只容忍扩展名大小写/格式差异 */
+  /** 挂图清单里的一张图 → 素材库条目：清单写的文件名就是准的，只容忍扩展名差异 */
   function entryForPicture(pic) {
-    if (!pic) return null;
-    const entries = libraryFiles();
-    const file = String(pic.file || "").trim();
-    if (file) {
-      const lower = file.toLowerCase();
-      const exact = entries.find((entry) => entry.image && String(entry.name).toLowerCase() === lower);
-      if (exact) return exact;
-      // 不按编号换图：同名不同扩展名才认（.png / .PNG / .jpg）
-      const stem = lower.replace(/\.[^./]+$/, "");
-      return (
-        entries.find(
-          (entry) => entry.image && String(entry.name).toLowerCase().replace(/\.[^./]+$/, "") === stem
-        ) || null
-      );
-    }
-    // 清单没写文件名（极少见）时才退回按素材编号找
-    const code = String(pic.assetId || "").trim();
-    if (code) {
-      return entries.find((entry) => entry.image && entryHasCode(entry, code)) || null;
-    }
-    return null;
+    return findPictureEntry(pic, libraryFiles());
   }
 
   /** 本单元要挂的图：有 14 清单就按清单，没有才退回「按素材编号在素材库里找」 */
   function unitPicturePicks(unit) {
+    const attach = state.attach;
+    if (!attach) {
+      return {
+        manifest: false,
+        picks: unitReferenceCodes(unit).map((pick) => ({ ...pick })),
+        missing: [],
+        blocked: "",
+      };
+    }
     const pictures = manifestPictures(unit);
     if (!pictures) {
-      return { manifest: false, picks: unitReferenceCodes(unit).map((pick) => ({ ...pick })), missing: [] };
+      // 文本里有这一段、清单里没有：文本 / 清单错位，不能拿别的段的图顶上
+      const where = unit.segment
+        ? `段 ${unit.segment}`
+        : `镜 ${(unitShotNumbers(unit) || []).join("、") || unit.label || "?"}`;
+      return { manifest: true, picks: [], missing: [], blocked: `14 清单里没有${where}（文本 / 清单错位）` };
     }
+    const key = unit.segment
+      ? String(Number(unit.segment))
+      : String(Number((unitShotNumbers(unit) || [])[0] || 0));
+    const broken = (attach.broken && attach.broken[key]) || "";
+    if (broken) return { manifest: true, picks: [], missing: [], blocked: broken };
     const picks = [];
     const missing = [];
     pictures.forEach((pic) => {
-      const entry = entryForPicture(pic);
+      const entry = findPictureEntry(pic, libraryFiles());
       if (!entry) {
         missing.push({ picture: pic.index, file: pic.file || pic.name || "", code: pic.assetId || "" });
         return;
       }
-      picks.push({ code: pic.assetId || "", entry, picture: pic.index, name: pic.file || entry.name });
+      picks.push({
+        code: pic.assetId || "",
+        entry,
+        picture: pic.index,
+        name: pic.file || entry.name,
+        sha1: pic.sha1 || "",
+      });
     });
-    return { manifest: true, picks, missing };
+    return { manifest: true, picks, missing, blocked: "" };
   }
 
   /** 09 是唯一事实来源：段时长对账；绑定角色不在该段 09 assetRefs 并集里时只提示（可能是画外仍在场） */
