@@ -5,7 +5,7 @@
 const TEXT_WIDGETS = ["text", "prompt", "string"];
 
 /** 桥接模块构建号：面板徽标里一起显示，用来确认浏览器加载的是新代码 */
-export const BRIDGE_BUILD = "20261124c";
+export const BRIDGE_BUILD = "20261213a";
 
 /** 只返回真正参与执行的工作流节点（排除静音 mode 2 与旁路 mode 4） */
 export function getNodes(app) {
@@ -854,6 +854,83 @@ export function pruneIdleLoaders(app) {
     cleared += 1;
   }
   return cleared;
+}
+
+/** 这个加载窗口的输出是不是只喂参考链（规则桥 / 参考图节点 / Ref2V 参考位） */
+function feedsReferenceChain(app, node) {
+  const output = Array.isArray(node.outputs) ? node.outputs[0] : null;
+  const links = (output && Array.isArray(output.links) ? output.links : []) || [];
+  if (!links.length) return false;
+  return links.every((linkId) => {
+    const link = getLink(app, linkId);
+    const target = link ? getNodeById(app, link.target_id) : null;
+    if (!target) return false;
+    const type = String(target.type || "");
+    return RULE_BRIDGE_TYPE.test(type) || TAGGED_PICTURE_TYPE.test(type) || STOCK_REF2V_TYPE.test(type);
+  });
+}
+
+/**
+ * 本镜没用到的参考图窗口：清空图片并设为 Bypass。
+ * 范围比 pruneIdleLoaders 大一圈——连线已经断了、图片还留在窗口里的游离节点也清掉
+ * （槽 6–9 的残留就是这么漏下来的）。首帧 / 尾帧 / 首帧入口的加载窗口不动。
+ */
+export function purgeStrayReferenceImages(app, keepNodes = []) {
+  const keep = new Set((keepNodes || []).filter(Boolean).map((node) => String(node.id)));
+  ["first", "last"].forEach((kind) => {
+    const target = findFrameInput(app, kind);
+    const loader = target ? followInput(app, target.node, target.input.name) : null;
+    if (loader) keep.add(String(loader.id));
+  });
+  const entry = findImageEntry(app);
+  if (entry && entry.kind === "loader") keep.add(String(entry.node.id));
+
+  let cleared = 0;
+  let bypassed = 0;
+  for (const node of getAllNodes(app)) {
+    if (node.mode === 2) continue;
+    if (keep.has(String(node.id))) continue;
+    const type = String(node.type || "");
+    if (/LoadImage/i.test(type)) {
+      const widget = getWidget(node, "image");
+      if (!widget) continue;
+      const props = node.properties || {};
+      const marked = props.sbReferenceLoader || props.sbRefSlot != null || props.sbFrame;
+      // 没打过标记、也不是只喂参考链的窗口（别的分支在用的图）不动
+      if (!marked && !feedsReferenceChain(app, node)) continue;
+      const hasImage = !!String(widget.value || "").trim();
+      if (!hasImage && node.mode === 4) continue;
+      if (hasImage) {
+        widget.value = "";
+        cleared += 1;
+      }
+      if (node.mode !== 4) {
+        node.mode = 4;
+        bypassed += 1;
+      }
+      markDirty(app, node);
+      continue;
+    }
+    if (!TAGGED_PICTURE_TYPE.test(type)) continue;
+    const props = node.properties || {};
+    const loader = followInput(app, node, "image");
+    const image = loader ? getWidget(loader, "image") : null;
+    const cut = !!(image && /_cut\.png$/i.test(String(image.value || "")));
+    // 只清面板建过的参考图节点，工作流自带的 Tagged Picture 不动
+    if (!props.sbReference && !cut) continue;
+    if (loader && !keep.has(String(loader.id)) && image && String(image.value || "").trim()) {
+      image.value = "";
+      loader.mode = 4;
+      markDirty(app, loader);
+      cleared += 1;
+    }
+    if (node.mode !== 4) {
+      node.mode = 4;
+      bypassed += 1;
+      markDirty(app, node);
+    }
+  }
+  return { cleared, bypassed };
 }
 
 /** 把已经直连参考条件的素材改接成「加载图 → 规则桥 → Ref2V」；桥到 Ref2V 始终连着 */

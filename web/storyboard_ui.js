@@ -10,6 +10,7 @@ import {
   extractUnitIds,
   parseAnyStoryboard,
   parseAssetNames,
+  parseAttachManifest,
   parseBindingManifest,
   parseFrameName,
   parseSegmentManifest,
@@ -17,7 +18,7 @@ import {
   resolveAudioRefs,
   resolveBindingAssets,
   summarize,
-} from "./storyboard_parser.js?v=20261129a";
+} from "./storyboard_parser.js?v=20261213a";
 import {
   applyUnitParams,
   autoDetectTargets,
@@ -52,6 +53,7 @@ import {
   listNodeOptions,
   pruneReferenceNodes,
   pruneIdleLoaders,
+  purgeStrayReferenceImages,
   readH3Plan,
   readResolutionSettings,
   readRuleBridgeText,
@@ -76,13 +78,13 @@ import {
   writePlanPromptPrefix,
   writeRuleBridgeText,
   writeH3Shot,
-} from "./storyboard_bridge.js?v=20261124c";
+} from "./storyboard_bridge.js?v=20261213a";
 
 const STORAGE_KEY = "comfy.storyboard.panel.v1";
 const SETTINGS_REV = 3;
 // 面板版本号以插件 __version__ 为准，打开面板时从 /storyboard/version 取；
 // 下面的值只是后端接口不可用时（旧后端 / zip 安装）的占位
-let PANEL_VERSION = `v0.53.75 · 接点 · ${BRIDGE_BUILD}`;
+let PANEL_VERSION = `v0.53.76 · 接点 · ${BRIDGE_BUILD}`;
 const DRAFT_STEPS = 6;
 // 原生 Ref2V 没有 H3 计划节点，草稿靠降像素档：0.25MP 约等于 640×360
 const DRAFT_MEGAPIXELS = 0.25;
@@ -508,6 +510,8 @@ function loadState() {
     // 13 段清单判定的「尾帧续接」段（正文只有 17 / 25 写了 continue，20 / 30 靠清单），刷新后叠回
     continuitySegments:
       saved.continuitySegments && typeof saved.continuitySegments === "object" ? saved.continuitySegments : {},
+    // 14-挂图清单.json（出包端算好的「段 / 镜 → 图位 → 素材文件」），刷新后照旧挂图
+    attach: saved.attach && typeof saved.attach === "object" ? saved.attach : null,
     draftBase:
       saved.draftBase &&
       typeof saved.draftBase === "object" &&
@@ -687,7 +691,7 @@ export function createStoryboardPanel(root, app) {
       <summary>怎么用（三步）</summary>
       <div class="sb-box-body">
         <ol>
-          <li><b>导入分镜</b>：点右上角「导入分镜」选 .md / .zip / 多个文件，或点「文件夹」选整个提示词包目录，也可以把文件 / 文件夹直接拖进来；豆包提示词包优先选 <b>09-分镜表.json</b>，也可以一次多选 09 / 07 / 05（连同 03 素材表、04 声音与对白表），镜数不一致时以 09 为准。</li>
+          <li><b>导入分镜</b>：点右上角「导入分镜」选 .md / .zip / 多个文件，或点「文件夹」选整个提示词包目录，也可以把文件 / 文件夹直接拖进来；豆包提示词包优先选 <b>09-分镜表.json</b>，也可以一次多选 09 / 07 / 05（连同 03 素材表、04 声音与对白表），镜数不一致时以 09 为准。新版包请把 <b>14-挂图清单.json</b> 一起选上：面板按清单的数组顺序逐位挂图，缺一张会直接报「第 N 张缺图」并禁止排队。</li>
           <li><b>导入素材库</b>：点「素材库」选母库文件夹；文件名里带 S-01 / R-01 / S02-U01 的会自动对上。</li>
           <li><b>打开工作流</b>：在 ComfyUI 里打开你要用的图生视频工作流（面板顶部变绿就说明认到了）。</li>
           <li><b>按顺序做</b>：点下面的「应用下一镜」，素材会自动上传并填好，再回 ComfyUI 点「运行」；出完 4 条再回来点下一镜。</li>
@@ -936,6 +940,7 @@ export function createStoryboardPanel(root, app) {
                   state.doc.units.filter((unit) => unit.continuityFromPrev).map((unit) => [unit.id, true])
                 )
               : {},
+          attach: state.attach || null,
           draftBase: state.draftBase,
           quality: state.quality,
           selected: state.selected,
@@ -1703,8 +1708,8 @@ export function createStoryboardPanel(root, app) {
   function unitPictureBindings(unit, lang = "zh") {
     const slotCount = referenceImageSlots(app).length;
     if (!slotCount) return [];
-    return unitReferenceCodes(unit)
-      .slice(0, slotCount)
+    return unitPicturePicks(unit)
+      .picks.slice(0, slotCount)
       .map((pick, index) => {
         const label = `<Picture ${index + 1}>`;
         const name = assetName(pick.code) || pick.code;
@@ -1796,7 +1801,7 @@ export function createStoryboardPanel(root, app) {
       // 手动从上一镜末帧取的图排在参考图最后一位
       const extra = continuityPick(unit);
       if (extra) {
-        const index = unitReferenceCodes(unit).length + 1;
+        const index = unitPicturePicks(unit).picks.length + 1;
         lines.push(
           "",
           `<Picture ${index}> is ${extra.cropped ? "a cropped detail" : "the last frame"} from the previous shot ${
@@ -2315,10 +2320,36 @@ export function createStoryboardPanel(root, app) {
   async function applyReferenceImagesToUnit(unit, slots) {
     let list = slots || referenceImageSlots(app);
     if (!list.length) return { ok: true, message: "工作流里没有 Ref2V 参考位（Picture）" };
-    const picks = unitReferenceCodes(unit);
-    // 手动取的上一镜末帧排在参考图最后一位
+    // 有 14 挂图清单就照表挂：数组顺序就是挂图顺序，张数以清单为准
+    const plan = unitPicturePicks(unit);
+    if (plan.missing.length) {
+      const holes = plan.missing
+        .map((item) => `第 ${item.picture} 张缺图 ${item.file || item.code || "（清单没写文件名）"}`)
+        .join("；");
+      return { ok: false, message: `挂图清单对不上素材库：${holes}；补齐后再应用（本次没有改动工作流）` };
+    }
+    const picks = plan.picks;
+    // 提示词里的 <Picture k> 不能超过本镜实际挂图数量，越界会让模型读到空图位
+    const refs = String(unit.promptEn || "").match(/<Picture\s+(\d+)>/g) || [];
+    const overflow = refs.map((item) => Number(item.replace(/\D/g, ""))).filter((no) => no > picks.length);
+    if (overflow.length) {
+      return {
+        ok: false,
+        message: `提示词引用了 <Picture ${Math.max(...overflow)}>，但本镜只挂 ${picks.length} 张图${
+          plan.manifest ? "（14 挂图清单）" : "（素材编号）"
+        }；先补齐素材`,
+      };
+    }
+    if (picks.length > 9) {
+      return { ok: false, message: `本镜要挂 ${picks.length} 张图，超过 Ref2V 的 9 个参考位` };
+    }
+    // 手动取的上一镜末帧排在参考图最后一位（9 个参考位已经占满就不接）
     const extra = continuityPick(unit);
-    if (extra) picks.push(extra);
+    if (extra && picks.length >= 9) {
+      logLine(`${unit.id} 已挂 9 张图，衔接帧 ${extra.entry.name} 没接入（参考位满了）`, "warn");
+    } else if (extra) {
+      picks.push(extra);
+    }
     if (picks.length > list.length) list = ensureReferenceSlots(app, picks.length);
     // 素材连接参考条件必须经过规则桥（没有就自动插入并改接）
     list = routeReferenceSlotsThroughBridge(app);
@@ -2336,6 +2367,15 @@ export function createStoryboardPanel(root, app) {
       }
     }
     if (!stale && referenceSlotsMatch(list, picks)) {
+      // 已就位也要清一遍游残留：上一镜的游离加载窗口不能留图
+      const keptLoaders = list.slice(0, picks.length).map((slot) => slot.loader);
+      purgeStrayReferenceImages(app, keptLoaders.filter(Boolean));
+      const mismatches = verifyReferenceSlots(picks);
+      if (mismatches.length) {
+        return { ok: false, message: `回读不一致：${mismatches.slice(0, 3).join("；")}；已中止，请检查素材库` };
+      }
+      const mapping = pictureMapping(picks);
+      if (picks.length) logLine(`挂图 ${unit.id}：${mapping}`, "info");
       return {
         ok: true,
         message: picks.length
@@ -2407,20 +2447,70 @@ export function createStoryboardPanel(root, app) {
     }
     // 断开只在 9 个窗口 ↔ 规则桥之间做；再补一遍「规则桥 → Ref2V」，保证这条链一直完整
     routeReferenceSlotsThroughBridge(app);
+    // 本镜没用到的加载窗口 / 参考图节点（含连线已断、图还留在里面的游离节点）清空并 Bypass
+    const keptLoaders = referenceImageSlots(app)
+      .filter((slot) => slot.index < picks.length)
+      .map((slot) => slot.loader)
+      .filter(Boolean);
+    const purged = purgeStrayReferenceImages(app, keptLoaders);
     const idle = pruneIdleLoaders(app);
+    // 提交前回读：9 个参考位逐位核对，和清单不一致就不许排队
+    const mismatches = verifyReferenceSlots(picks);
     if (kept) parts.push(`沿用 ${kept} 张`);
     const written = filled - kept;
     if (written) parts.push(`写入 ${written} 张`);
     if (cleared) parts.push(`关闭 ${cleared} 个用不到的参考位`);
     if (clearResult.left) parts.push(`还有 ${clearResult.left} 根多余连线没断开`);
     if (idle) parts.push(`清空 ${idle} 个未使用的加载窗口`);
+    if (purged.cleared || purged.bypassed) {
+      parts.push(`清掉游离参考图 ${purged.cleared} 张、停用 ${purged.bypassed} 个节点`);
+    }
     if (failed.length) parts.push(`失败 ${failed.length} 张：${failed.slice(0, 3).join("、")}`);
     if (offline) parts.push("素材文件不在当前会话（刷新过页面），重新点一次「素材库」选文件夹即可");
     if (created) parts.push(`新建 ${created} 个加载窗口（画布上没有可复用的空闲窗口）`);
     if (picks.length > list.length) {
       parts.push(`参考位只有 ${list.length} 个，第 ${list.length + 1} 张起的素材没接上`);
     }
+    if (mismatches.length) {
+      parts.push(`回读不一致：${mismatches.slice(0, 3).join("；")}`);
+      return { ok: false, message: parts.join("；") };
+    }
+    if (picks.length) logLine(`挂图 ${unit.id}：${pictureMapping(picks)}`, "info");
     return { ok: filled > 0 || !picks.length, message: parts.join("；") };
+  }
+
+  /** 参考位回读：逐位核对文件名，和清单不一致就不许排队 */
+  function verifyReferenceSlots(picks) {
+    const slots = referenceImageSlots(app);
+    const problems = [];
+    picks.forEach((pick, index) => {
+      const slot = slots.find((item) => item.index === index);
+      const expected = pick.entry.uploadedName || pick.entry.name;
+      if (!slot) {
+        problems.push(`第 ${index + 1} 位没有参考位`);
+        return;
+      }
+      const actual = slotValue(slot);
+      if (actual !== expected) {
+        problems.push(`第 ${index + 1} 位是「${actual || "空"}」，应为「${expected}」`);
+      } else if (!slot.loader || slot.loader.mode !== 0) {
+        problems.push(`第 ${index + 1} 位的加载窗口没启用`);
+      }
+    });
+    // 第 N+1..9 位必须是空的 + 已 Bypass
+    slots.forEach((slot) => {
+      if (slot.index < picks.length) return;
+      if (slotValue(slot)) problems.push(`第 ${slot.index + 1} 位残留「${slotValue(slot)}」`);
+      if (slot.loader && slot.loader.mode !== 4) problems.push(`第 ${slot.index + 1} 位加载窗口没停用`);
+    });
+    return problems;
+  }
+
+  /** 一行回执：Picture 1 ← S-01 S-01_sheet_v01.png */
+  function pictureMapping(picks) {
+    return picks
+      .map((pick, index) => `Picture ${index + 1} ← ${pick.code || "-"} ${pick.entry.uploadedName || pick.entry.name}`)
+      .join("；");
   }
 
   /** 原生 Ref2V：把本镜的参考音频按顺序写到 ref_audios.ref_audio_0..N，多余的断开 */
@@ -3519,6 +3609,15 @@ export function createStoryboardPanel(root, app) {
           })
           .join("")}</div>`
       : "";
+    // 14 挂图清单已读入时，直接把「Picture N → 素材编号 → 文件名」摊在卡片上
+    const pictureList = manifestPictures(unit);
+    const pictureLine =
+      pictureList && pictureList.length
+        ? `<div class="sb-line"><b>挂图</b> ${pictureList
+            .map((pic) => `P${pic.index} ${pic.assetId || "-"} ${pic.file || pic.name || ""}`)
+            .map((text) => escapeHtml(text))
+            .join(" ｜ ")}</div>`
+        : "";
     const image = state.images[unit.id];
     const imageLine = image ? `<div class="sb-line"><b>首帧图</b> ${escapeHtml(image)}</div>` : "";
     const libFiles = libraryMatches(unit);
@@ -3608,6 +3707,7 @@ export function createStoryboardPanel(root, app) {
             : ""
         }
         ${assets}
+        ${pictureLine}
         ${imageLine}
         ${libLine}
         ${frameLine}
@@ -3778,7 +3878,7 @@ export function createStoryboardPanel(root, app) {
     const plan = planInfoSafe();
     if (plan && plan.shots.length) {
       // 参考位可能被前端收起，先按本镜素材数量补回来，再生成用途说明与规则前缀
-      const need = unitReferenceCodes(unit).length;
+      const need = unitPicturePicks(unit).picks.length;
       if (need) ensureReferenceSlots(app, need);
       // 应用前确保 Plan 里有自动生成的参考图规则
       ensurePlanRulePrefix();
@@ -4460,8 +4560,14 @@ export function createStoryboardPanel(root, app) {
   async function missingAssetEntries() {
     const codes = new Set();
     const ids = new Set();
+    const files = new Set();
     for (const unit of state.doc.units) {
       (unit.assets || []).forEach((code) => codes.add(canonicalCode(code)));
+      // 14 挂图清单按清单挂图：清单里的编号 / 文件名也算本片要用的素材
+      (manifestPictures(unit) || []).forEach((pic) => {
+        if (pic.assetId) codes.add(canonicalCode(pic.assetId));
+        if (pic.file) files.add(String(pic.file).toLowerCase());
+      });
       // 六段式单元包的参考音频写在「音色绑定」里（V-01），也算本片要用的素材
       (unit.audioRefs || []).forEach((ref) => {
         if (ref.code) codes.add(canonicalCode(ref.code));
@@ -4473,7 +4579,8 @@ export function createStoryboardPanel(root, app) {
       if (entry.uploadedName || fileHandles.has(entry.path)) return false;
       const byCode = (entry.codes || []).some((code) => codes.has(canonicalCode(code)));
       const byUnit = (entry.units || []).some((id) => ids.has(id));
-      return byCode || byUnit;
+      const byFile = files.has(String(entry.name || "").toLowerCase());
+      return byCode || byUnit || byFile;
     });
     const missing = [];
     let adopted = 0;
@@ -4493,6 +4600,31 @@ export function createStoryboardPanel(root, app) {
     return missing;
   }
 
+  /** 14 挂图清单里对不上素材库的图：开跑前先点出来，别等第一镜挂图失败才发现 */
+  function missingManifestPictures(units) {
+    const holes = [];
+    (units || []).forEach((unit) => {
+      const pictures = manifestPictures(unit);
+      if (!pictures) return;
+      pictures.forEach((pic) => {
+        if (entryForPicture(pic)) return;
+        holes.push(`${unit.id} 第 ${pic.index} 张 ${pic.file || pic.name || pic.assetId}`);
+      });
+    });
+    return holes;
+  }
+
+  /** 提交前回读：当前单元按清单该挂的图，和画布上的参考位逐位比对 */
+  function verifyCurrentPictures(unit) {
+    if (!referenceImageSlots(app).length) return [];
+    const plan = unitPicturePicks(unit);
+    if (plan.missing.length) {
+      return plan.missing.map((item) => `第 ${item.picture} 张缺图 ${item.file || item.code}`);
+    }
+    const extra = continuityPick(unit);
+    return verifyReferenceSlots(extra && plan.picks.length < 9 ? [...plan.picks, extra] : plan.picks);
+  }
+
   async function runAuto() {
     if (!state.doc || !state.doc.units.length) {
       if (el.auto) el.auto.checked = false;
@@ -4500,6 +4632,19 @@ export function createStoryboardPanel(root, app) {
       return;
     }
     if (autoRunning) return;
+    const scope = autoScope();
+    // 14 挂图清单里有对不上的图：开了也挂不全，先停
+    const holes = missingManifestPictures(scope.units);
+    if (holes.length) {
+      const reason = `自动模式未开始：14 挂图清单有 ${holes.length} 张图在素材库里找不到（${holes
+        .slice(0, 3)
+        .join("、")}${holes.length > 3 ? "…" : ""}）。补齐素材、重新点「素材库」后再开。`;
+      if (el.auto) el.auto.checked = false;
+      setAutoStatus(reason);
+      logLine(reason, "err");
+      toast(`14 挂图清单还有 ${holes.length} 张图没有素材，先补齐`, "err");
+      return;
+    }
     // 素材拿不到就开跑，第一镜必定写入失败，先把原因说清楚
     const missing = await missingAssetEntries();
     if (missing.length) {
@@ -4518,7 +4663,6 @@ export function createStoryboardPanel(root, app) {
     applying = true;
     el.next.disabled = true;
     if (el.auto) el.auto.checked = true;
-    const scope = autoScope();
     logLine(
       `自动模式开始：共 ${state.doc.units.length} 镜，勾选 ${scope.units.length} 镜，${
         state.draftBase ? `草稿档（${draftStepsValue()} 步）` : "成片档"
@@ -4555,6 +4699,16 @@ export function createStoryboardPanel(root, app) {
         const card = el.list.querySelector(`[data-id="${unit.id}"]`);
         if (card) card.scrollIntoView({ block: "nearest", behavior: "smooth" });
         if (autoStopRequested) break;
+        // 提交前回读参考位：和挂图清单不一致就不排队（不许带着上一镜的图去生成）
+        const pictureProblems = verifyCurrentPictures(unit);
+        if (pictureProblems.length) {
+          const reason = `参考位回读不一致：${pictureProblems.slice(0, 3).join("；")}`;
+          setCardMessage(unit, reason, "err");
+          setAutoStatus(`停在 ${unit.id}：${reason}`);
+          logLine(`${unit.id} ${reason}，已中止排队`, "err");
+          toast(`${unit.id} 参考位不对，已中止排队`, "err");
+          break;
+        }
         setAutoStatus(`第 ${done + 1} 镜：${unit.id} 已排队，等待生成…`);
         let queued = await queueCurrentGraph();
         if (!queued.ok && /invalid video file|video.*not in list|not in list.*video/i.test(queued.message)) {
@@ -4745,6 +4899,8 @@ export function createStoryboardPanel(root, app) {
     state.fingerprint = {};
     // 换了一份文档，上一份按镜号补的素材编号作废
     state.assetExtra = {};
+    // 上一包的 14 挂图清单（段 / 镜号）也不再适用：整包导入时下面会重新读
+    state.attach = null;
     // 新文档导入后总清单全部重新勾选
     state.selected = {};
     const docIds = new Set(state.doc.units.map((unit) => unit.id));
@@ -4841,8 +4997,8 @@ export function createStoryboardPanel(root, app) {
     }
   }
 
-  // 提示词包里的三类镜表 + 几张附表，按内容认；文件名前缀作兜底（00~12 是出包端固定编号）
-  const PACK_KIND_LABEL = { segments: "13 分段投喂", units: "12 单元稿", json: "09 JSON", csv: "07 CSV", txt: "05 TXT", shots: "01 分镜", assets: "03 素材", frames: "02 首尾帧", voicedlg: "04 声音与对白", manifest: "13 段清单", bindings: "挂图清单" };
+  // 提示词包里的三类镜表 + 几张附表，按内容认；文件名前缀作兜底（00~14 是出包端固定编号）
+  const PACK_KIND_LABEL = { segments: "13 分段投喂", units: "12 单元稿", json: "09 JSON", csv: "07 CSV", txt: "05 TXT", shots: "01 分镜", assets: "03 素材", frames: "02 首尾帧", voicedlg: "04 声音与对白", manifest: "13 段清单", bindings: "挂图清单", attach: "14 挂图清单" };
   const PACK_FILE_KIND = {
     "00": "doc",
     "01": "shots",
@@ -4856,6 +5012,7 @@ export function createStoryboardPanel(root, app) {
     "09": "json",
     "10": "frames",
     "12": "units",
+    "14": "attach",
   };
   // 附表单独导入时只提示用途，不报「没找到镜号」
   const PACK_KIND_HINT = {
@@ -4868,6 +5025,7 @@ export function createStoryboardPanel(root, app) {
     voice: "这是音色清单：音色已写在单元提示词的「音色绑定」行，不用单独导入",
     manifest: "13 段清单只用来核对段数 / 时长，不参与导入；请导入 13-分段投喂_结构化成片提示词.md",
     bindings: "挂图清单用来把段内图位对到素材编号，会和 13 一起自动读入（名单里的「缺」要先补素材）",
+    attach: "14 是挂图清单 JSON：请和 13（或 05）一起多选导入，面板按它逐位挂图",
     aux: "v10 的辅助文件（素材清单 / 场景坐标 / 段数据 / 关键帧清单）不参与导入",
     contract: "13 解析契约是给解析端的说明书（里面有段头示例），不含成片分镜，不用导入",
   };
@@ -4984,6 +5142,8 @@ export function createStoryboardPanel(root, app) {
     // 项目说明 / 讨论记录会整段引用单元稿与段头（86 个单元头 + 86 个 subject_definitions），
     // 正文特征不可靠，这两类先按编号定死
     if (prefix === "00" || prefix === "08") return PACK_FILE_KIND[prefix];
+    // 14 是出包端生成的挂图清单 JSON：按 kind 字段认，前缀作兜底
+    if (prefix === "14" || /["']kind["']\s*:\s*["']attach_manifest["']/i.test(head)) return "attach";
     // 先按正文认：出包端的编号含义会变（有的包里 04 是声音对白表，不是 04 镜表），
     // 只按前缀判会把附表当主源，整包解析出 0 镜
     // 解析契约是写给解析端的说明书，里面有段头 / 字段名的示例，不能被当成正文
@@ -5115,6 +5275,122 @@ export function createStoryboardPanel(root, app) {
       }
     });
     return applied;
+  }
+
+  /** 14 挂图清单：出包端算好的「段 / 镜 → 图位 → 素材文件」，面板照表挂图，不再从中文行里猜 */
+  function applyAttachManifest(text, fileName) {
+    const manifest = parseAttachManifest(text);
+    if (!manifest) {
+      logLine(`${fileName || "14-挂图清单.json"} 读不出来：不是 attach_manifest JSON，挂图仍按素材编号找`, "err");
+      return 0;
+    }
+    state.attach = manifest;
+    // 清单里的「编号 → 名称」并进素材表：卡片和日志用中文名，孤儿图位也能反查
+    if (state.doc) {
+      const names = state.doc.assetNames || {};
+      Object.entries(manifest.assets || {}).forEach(([code, info]) => {
+        const label = (info && (info.name || info.file)) || "";
+        if (!label) return;
+        const old = names[code];
+        if (!old || (!/[\u4e00-\u9fff]/.test(old) && /[\u4e00-\u9fff]/.test(label))) names[code] = label;
+      });
+      state.doc.assetNames = names;
+    }
+    const segs = Object.keys(manifest.segments || {}).length;
+    const shots = Object.keys(manifest.shots || {}).length;
+    const lists = Object.values(manifest.segments || {});
+    const pics = (lists.length ? lists : Object.values(manifest.shots || {})).reduce((sum, list) => sum + list.length, 0);
+    logLine(`已读入 14 挂图清单：${segs} 段 / ${shots} 镜 / ${pics} 张图（按清单顺序挂图，不再按素材编号猜）`, "ok");
+    if (state.doc && state.doc.units.length) {
+      const uncovered = state.doc.units.filter((unit) => !manifestPictures(unit));
+      if (uncovered.length) {
+        logLine(
+          `14 挂图清单里没有这些单元：${uncovered.slice(0, 6).map((unit) => unit.id).join("、")}${
+            uncovered.length > 6 ? "…" : ""
+          }；它们会退回按素材编号挂图`,
+          "warn"
+        );
+      }
+    }
+    if (manifest.errors.length) {
+      logLine(`挂图清单有 ${manifest.errors.length} 处结构问题：${manifest.errors.slice(0, 3).join("；")}`, "err");
+    }
+    if (manifest.warnings.length) {
+      logLine(
+        `挂图清单提示：${manifest.warnings.slice(0, 3).join("；")}${manifest.warnings.length > 3 ? "…" : ""}`,
+        "warn"
+      );
+    }
+    if (manifest.missing && manifest.missing.length) {
+      logLine(
+        `14 挂图清单自报 ${manifest.missing.length} 张缺图：应用到这些段时会报「第 N 张缺图」并中止，先补素材`,
+        "warn"
+      );
+    }
+    if (state.doc) renderList();
+    persist();
+    return segs || shots;
+  }
+
+  /** 14 挂图清单：本单元该挂哪几张图（数组顺序就是挂图顺序） */
+  function manifestPictures(unit) {
+    const attach = state.attach;
+    if (!attach || !unit) return null;
+    const seg = Number(unit.segment);
+    if (Number.isFinite(seg) && seg > 0 && attach.segments) {
+      const bySeg = attach.segments[String(seg)];
+      if (bySeg && bySeg.length) return bySeg;
+    }
+    const shots = unitShotNumbers(unit);
+    if (shots.length === 1 && attach.shots) {
+      const byShot = attach.shots[String(Number(shots[0]))];
+      if (byShot && byShot.length) return byShot;
+    }
+    return null;
+  }
+
+  /** 挂图清单里的一张图 → 素材库条目：清单写的文件名就是准的，只容忍扩展名大小写/格式差异 */
+  function entryForPicture(pic) {
+    if (!pic) return null;
+    const entries = libraryFiles();
+    const file = String(pic.file || "").trim();
+    if (file) {
+      const lower = file.toLowerCase();
+      const exact = entries.find((entry) => entry.image && String(entry.name).toLowerCase() === lower);
+      if (exact) return exact;
+      // 不按编号换图：同名不同扩展名才认（.png / .PNG / .jpg）
+      const stem = lower.replace(/\.[^./]+$/, "");
+      return (
+        entries.find(
+          (entry) => entry.image && String(entry.name).toLowerCase().replace(/\.[^./]+$/, "") === stem
+        ) || null
+      );
+    }
+    // 清单没写文件名（极少见）时才退回按素材编号找
+    const code = String(pic.assetId || "").trim();
+    if (code) {
+      return entries.find((entry) => entry.image && entryHasCode(entry, code)) || null;
+    }
+    return null;
+  }
+
+  /** 本单元要挂的图：有 14 清单就按清单，没有才退回「按素材编号在素材库里找」 */
+  function unitPicturePicks(unit) {
+    const pictures = manifestPictures(unit);
+    if (!pictures) {
+      return { manifest: false, picks: unitReferenceCodes(unit).map((pick) => ({ ...pick })), missing: [] };
+    }
+    const picks = [];
+    const missing = [];
+    pictures.forEach((pic) => {
+      const entry = entryForPicture(pic);
+      if (!entry) {
+        missing.push({ picture: pic.index, file: pic.file || pic.name || "", code: pic.assetId || "" });
+        return;
+      }
+      picks.push({ code: pic.assetId || "", entry, picture: pic.index, name: pic.file || entry.name });
+    });
+    return { manifest: true, picks, missing };
   }
 
   /** 09 是唯一事实来源：段时长对账；绑定角色不在该段 09 assetRefs 并集里时只提示（可能是画外仍在场） */
@@ -5291,6 +5567,17 @@ export function createStoryboardPanel(root, app) {
     const main = primary || usable[0];
     if (!main) return;
     importRaw(main.text, main.file.name);
+
+    // 14 挂图清单：出包端算好的「段 / 镜 → 图位 → 素材文件」，优先于从正文猜图位
+    const attachEntry = entries.find((entry) => entry.kind === "attach");
+    if (attachEntry) {
+      applyAttachManifest(attachEntry.text, attachEntry.file.name);
+    } else if (state.doc && state.doc.units.length) {
+      logLine(
+        "这次没选 14-挂图清单.json：挂图退回「按素材编号在素材库里找」，图位可能和提示词里的 <Picture N> 对不上",
+        "warn"
+      );
+    }
 
     // 同一份包的几份镜表：镜数不一致就以主源为准，并在日志里说清楚。
     // 13 是 34 段、12 是 15 单元，直接比单元数没有意义，统一按「覆盖到的全片镜头号」算

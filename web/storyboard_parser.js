@@ -903,6 +903,110 @@ export function parseBindingManifest(text) {
   return rows;
 }
 
+/**
+ * 14-挂图清单.json（attach_manifest v1）：出包端已经把「段 / 镜 → 图位 → 素材文件」算好。
+ * 面板只读这份 JSON，不再从中文的「素材绑定」行里猜图位。
+ *
+ * 返回 { version, imageLimit, assets, segments, shots, errors, warnings }
+ *   segments / shots 的值是 pictures 数组，**数组顺序就是挂图顺序**，
+ *   每张图：{ index, tag, assetId, kind, name, file }
+ */
+export function parseAttachManifest(text) {
+  let data = null;
+  try {
+    data = JSON.parse(String(text || ""));
+  } catch (error) {
+    return null;
+  }
+  if (!data || typeof data !== "object") return null;
+  const hasList = Array.isArray(data.segments) || Array.isArray(data.shots);
+  if (!hasList) return null;
+
+  const errors = [];
+  const warnings = [];
+  // 出包端自己报的缺图 / 提示，原样带出来（面板不猜）
+  (Array.isArray(data.warnings) ? data.warnings : []).forEach((item) => {
+    const text = typeof item === "string" ? item.trim() : "";
+    if (text) warnings.push(text);
+  });
+  const missing = Array.isArray(data.missing) ? data.missing : [];
+  if (missing.length) warnings.push(`清单自报 ${missing.length} 张图缺失`);
+  const imageLimit = Number(data.imageLimit) || 9;
+  if (Number(data.version) && Number(data.version) !== 1) {
+    warnings.push(`挂图清单版本 ${data.version}，面板按 v1 读取`);
+  }
+
+  const normalize = (rawPictures, label) => {
+    const pictures = [];
+    const files = new Set();
+    (Array.isArray(rawPictures) ? rawPictures : []).forEach((item, at) => {
+      const pic = item && typeof item === "object" ? item : {};
+      const file = String(pic.file || "").trim();
+      const name = String(pic.name || "").trim();
+      const assetId = String(pic.assetId || "").trim();
+      if (!file && !name && !assetId) {
+        warnings.push(`${label} 第 ${at + 1} 条没有文件名 / 素材编号，已跳过`);
+        return;
+      }
+      const index = pictures.length + 1;
+      // 数组顺序就是挂图顺序；index 只是回执，写乱了说明出包端有 bug
+      if (pic.index != null && Number(pic.index) !== index) {
+        errors.push(`${label} 第 ${index} 条写的是 index ${pic.index}，图位必须 1..N 连续`);
+      }
+      if (file && files.has(file.toLowerCase())) {
+        warnings.push(`${label} 重复挂同一张图：${file}`);
+      }
+      if (file) files.add(file.toLowerCase());
+      pictures.push({
+        index,
+        tag: String(pic.tag || `<Picture ${index}>`),
+        assetId,
+        kind: String(pic.kind || ""),
+        name,
+        file,
+      });
+    });
+    if (pictures.length > imageLimit) {
+      errors.push(`${label} 挂了 ${pictures.length} 张图，超过 ${imageLimit} 个参考位`);
+    }
+    return pictures;
+  };
+
+  const segments = {};
+  (Array.isArray(data.segments) ? data.segments : []).forEach((item) => {
+    const seg = Number(item && item.seg);
+    if (!Number.isFinite(seg) || seg < 1) {
+      warnings.push(`挂图清单里有一段没写段号，已跳过`);
+      return;
+    }
+    const key = String(seg);
+    segments[key] = normalize(item.pictures, `段 ${String(seg).padStart(2, "0")}`);
+  });
+
+  const shots = {};
+  (Array.isArray(data.shots) ? data.shots : []).forEach((item) => {
+    const shot = Number(item && item.shot);
+    if (!Number.isFinite(shot) || shot < 1) {
+      warnings.push(`挂图清单里有一镜没写镜号，已跳过`);
+      return;
+    }
+    const key = String(shot);
+    shots[key] = normalize(item.pictures, `镜 ${String(shot).padStart(2, "0")}`);
+  });
+
+  const assets = {};
+  Object.entries(data.assets && typeof data.assets === "object" ? data.assets : {}).forEach(([code, info]) => {
+    if (!code || !info || typeof info !== "object") return;
+    assets[code] = {
+      kind: String(info.kind || ""),
+      name: String(info.name || ""),
+      file: String(info.file || ""),
+    };
+  });
+
+  return { version: Number(data.version) || 1, imageLimit, assets, segments, shots, missing, errors, warnings };
+}
+
 /** 分段投喂自检：段头镜数 / 切点 / 结尾时间 / 台词留白 / Subject 定义 / 保留分析 / 图位 / 帧秒自洽 */
 function validateSegmentUnits(units, warnings) {
   (units || []).forEach((unit) => {
