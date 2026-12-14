@@ -87,7 +87,7 @@ const STORAGE_KEY = "comfy.storyboard.panel.v1";
 const SETTINGS_REV = 3;
 // 面板版本号以插件 __version__ 为准，打开面板时从 /storyboard/version 取；
 // 下面的值只是后端接口不可用时（旧后端 / zip 安装）的占位
-let PANEL_VERSION = `v0.53.77 · 接点 · ${BRIDGE_BUILD}`;
+let PANEL_VERSION = `v0.53.78 · 接点 · ${BRIDGE_BUILD}`;
 const DRAFT_STEPS = 6;
 // 原生 Ref2V 没有 H3 计划节点，草稿靠降像素档：0.25MP 约等于 640×360
 const DRAFT_MEGAPIXELS = 0.25;
@@ -2755,9 +2755,13 @@ export function createStoryboardPanel(root, app) {
     link.remove();
   }
 
+  /** 批量下载进行中：防止重复点 */
+  let batchRunning = false;
+
   /**
    * 批量下载：清单里所有已生成的成片打成一个 zip。
-   * 由后端自己读 output 目录，前端不用逐个请求 /view（那些请求在 pod 上会被网关拦）。
+   * 后端先起任务再返回任务号，前端轮询「已打包 N/M」，打包好再单独下载 zip；
+   * 200+ 个视频一次请求等完会被网关超时掐断，也会让界面看起来像卡死。
    */
   async function downloadAllVideos() {
     const units = state.doc ? state.doc.units : [];
@@ -2777,29 +2781,70 @@ export function createStoryboardPanel(root, app) {
       toast("清单里还没有已生成的成片", "err");
       return;
     }
-    toast(`正在打包 ${items.length} 个视频…`, "ok");
+    if (batchRunning) {
+      toast("正在打包，等当前任务结束再点", "warn");
+      return;
+    }
+    batchRunning = true;
     try {
-      const response = await api.fetchApi("/storyboard/batch-download", {
+      toast(`正在打包 ${items.length} 个视频…`, "ok");
+      const start = await api.fetchApi("/storyboard/batch-download", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ items }),
       });
-      if (!response.ok) {
-        const data = await response.json().catch(() => null);
-        toast(`打包失败：${(data && data.message) || `HTTP ${response.status}`}`, "err");
-        return;
+      const info = await start.json().catch(() => null);
+      if (!start.ok || !info || !info.job) {
+        throw new Error((info && info.message) || `HTTP ${start.status}`);
       }
-      const missing = Number(response.headers.get("X-Storyboard-Missing") || 0);
-      const added = Number(response.headers.get("X-Storyboard-Added") || 0) || items.length - missing;
-      const url = URL.createObjectURL(await response.blob());
-      triggerDownload(url, `分镜成片_${added}条.zip`);
+      const job = info.job;
+      const total = Number(info.total) || items.length;
+      const deadline = Date.now() + 2 * 60 * 60 * 1000;
+      let final = null;
+      while (Date.now() < deadline) {
+        await sleep(1000);
+        const response = await api.fetchApi(
+          `/storyboard/batch-download/status?job=${encodeURIComponent(job)}`,
+          { cache: "no-store" }
+        );
+        const status = await response.json().catch(() => null);
+        if (!response.ok || !status) {
+          throw new Error((status && status.message) || `HTTP ${response.status}`);
+        }
+        if (status.state === "error") throw new Error(status.error || "打包失败");
+        if (status.state === "empty") throw new Error("这些视频都不在服务器上了");
+        if (status.state === "done") {
+          final = status;
+          break;
+        }
+        toast(`正在打包 ${Number(status.done) || 0}/${total} 个视频…`, "ok");
+      }
+      if (!final) throw new Error("打包超过 2 小时，建议分批下载");
+      const size = Number(final.size) || 0;
+      const sizeText = size ? `，${(size / 1073741824).toFixed(2)} GB` : "";
+      toast(`打包完成：${final.added} 个${final.missing ? `，跳过 ${final.missing} 个` : ""}${sizeText}，开始下载…`, "ok");
+      if (size > 2 * 1073741824) {
+        logLine(`打包 ${sizeText}：浏览器要先把整个 zip 缓存在内存里，太大可能卡住；建议分批下载`, "warn");
+      }
+      const file = await api.fetchApi(`/storyboard/batch-download/file?job=${encodeURIComponent(job)}`, {
+        cache: "no-store",
+      });
+      if (!file.ok) {
+        const data = await file.json().catch(() => null);
+        throw new Error((data && data.message) || `下载失败：HTTP ${file.status}`);
+      }
+      toast(`正在下载 zip${sizeText}…`, "ok");
+      const url = URL.createObjectURL(await file.blob());
+      triggerDownload(url, `分镜成片_${final.added}条.zip`);
       setTimeout(() => URL.revokeObjectURL(url), 60000);
       toast(
-        `已打包 ${added} 个视频${missing ? `；${missing} 个文件不在服务器上，已跳过` : ""}`,
-        missing ? "warn" : "ok"
+        `已下载 ${final.added} 个视频${final.missing ? `；${final.missing} 个不在服务器上，已跳过` : ""}`,
+        "ok"
       );
     } catch (error) {
       toast(`打包失败：${error && error.message ? error.message : error}`, "err");
+    } finally {
+      batchRunning = false;
     }
   }
 
@@ -4740,18 +4785,22 @@ export function createStoryboardPanel(root, app) {
     return missing;
   }
 
-  /** 14 挂图清单里对不上素材库的图：开跑前先点出来，别等第一镜挂图失败才发现 */
+  /** 14 挂图清单里对不上素材库的图：按文件聚合（同一个文件会被很多段引用，不能按图位计数） */
   function missingManifestPictures(units) {
-    const holes = [];
+    const counts = new Map();
     (units || []).forEach((unit) => {
       const pictures = manifestPictures(unit);
       if (!pictures) return;
       pictures.forEach((pic) => {
         if (entryForPicture(pic)) return;
-        holes.push(`${unit.id} 第 ${pic.index} 张 ${pic.file || pic.name || pic.assetId}`);
+        const file = pic.file || pic.name || pic.assetId;
+        const item = counts.get(file) || { file, count: 0, units: [] };
+        item.count += 1;
+        if (item.units.length < 3 && !item.units.includes(unit.id)) item.units.push(unit.id);
+        counts.set(file, item);
       });
     });
-    return holes;
+    return [...counts.values()].sort((a, b) => b.count - a.count);
   }
 
   /** 提交前回读：当前单元按清单该挂的图，和画布上的参考位逐位比对 */
@@ -4814,13 +4863,18 @@ export function createStoryboardPanel(root, app) {
     // 14 挂图清单里有对不上的图：开了也挂不全，先停
     const holes = missingManifestPictures(scope.units);
     if (holes.length) {
-      const reason = `自动模式未开始：14 挂图清单有 ${holes.length} 张图在素材库里找不到（${holes
-        .slice(0, 3)
-        .join("、")}${holes.length > 3 ? "…" : ""}）。补齐素材、重新点「素材库」后再开。`;
+      const slots = holes.reduce((sum, item) => sum + item.count, 0);
+      const head = holes
+        .slice(0, 4)
+        .map((item) => `${item.file}（${item.count} 处）`)
+        .join("、");
+      const reason = `自动模式未开始：${holes.length} 个素材文件在素材库里找不到，影响 ${slots} 个图位（${head}${
+        holes.length > 4 ? "…" : ""
+      }）。补齐素材、重新点「素材库」后再开。`;
       if (el.auto) el.auto.checked = false;
       setAutoStatus(reason);
       logLine(reason, "err");
-      toast(`14 挂图清单还有 ${holes.length} 张图没有素材，先补齐`, "err");
+      toast(`14 挂图清单还缺 ${holes.length} 个素材文件，先补齐`, "err");
       return;
     }
     // 素材拿不到就开跑，第一镜必定写入失败，先把原因说清楚

@@ -20,8 +20,10 @@ import logging
 import os
 import shutil
 import subprocess
+import threading
 import time
 import urllib.request
+import uuid
 import zipfile
 from pathlib import Path
 
@@ -32,7 +34,7 @@ from server import PromptServer
 WEB_DIRECTORY = "./web"
 
 # 版本号：与 pyproject.toml 的 [project] version 保持一致，发版时一起改
-__version__ = "0.53.77"
+__version__ = "0.53.78"
 
 PLUGIN_DIR = Path(__file__).parent
 
@@ -434,31 +436,59 @@ async def storyboard_ref_video(request):
     return web.json_response({"ok": True, "name": target.name, "source": source.name})
 
 
-@PromptServer.instance.routes.post("/storyboard/batch-download")
-async def storyboard_batch_download(request):
-    """把面板清单里已生成的成片打成一个 zip 返回。
+# ---------------- 批量下载：后台打包 + 进度轮询 ----------------
 
-    视频在 output 目录里，浏览器直连 /view 不带登录态（pod 网关会回「需要授权」），
-    所以由后端自己读文件、打包，前端只下一个 zip。
-    """
+# 打包任务表：job_id -> {state, total, done, added, missing, size, name, target, error}
+_BATCH_JOBS = {}
+_BATCH_JOB_TTL = 2 * 3600
+
+
+def _batch_tmp_dir():
+    return Path(folder_paths.get_temp_directory())
+
+
+def _safe_unlink(path):
     try:
-        data = await request.json()
-    except Exception:  # noqa: BLE001 - 请求体异常按缺参处理
-        data = {}
-    items = data.get("items") if isinstance(data, dict) else None
-    if not isinstance(items, list) or not items:
-        return web.json_response({"ok": False, "message": "没有要打包的视频"}, status=400)
+        Path(path).unlink()
+    except OSError:
+        pass
 
-    def build():
-        target = Path(folder_paths.get_temp_directory()) / f"storyboard_batch_{time.strftime('%Y%m%d_%H%M%S')}.zip"
-        added = 0
-        missing = 0
-        used = set()
-        # 视频本身已是压缩格式，ZIP_STORED 只做封装，不浪费时间再压一遍
+
+def _cleanup_batch_files(keep_name=None, max_age=1800):
+    """清掉上一次打包留下的 zip，避免 temp 被几个 GB 的包堆满。"""
+    now = time.time()
+    for path in _batch_tmp_dir().glob("storyboard_batch_*.zip"):
+        if keep_name and path.name == keep_name:
+            continue
+        try:
+            if now - path.stat().st_mtime > max_age:
+                path.unlink()
+        except OSError:
+            pass
+
+
+def _prune_batch_jobs():
+    now = time.time()
+    for job_id, job in list(_BATCH_JOBS.items()):
+        if now - job.get("started", now) > _BATCH_JOB_TTL:
+            if job.get("target"):
+                _safe_unlink(job["target"])
+            _BATCH_JOBS.pop(job_id, None)
+
+
+def _build_batch_zip(job_id, items):
+    """在工作线程里顺序打包（视频已是压缩格式，ZIP_STORED 只封装）。"""
+    job = _BATCH_JOBS.get(job_id)
+    if job is None:
+        return
+    target = _batch_tmp_dir() / f"storyboard_batch_{job_id}.zip"
+    added = 0
+    missing = 0
+    used = set()
+    try:
         with zipfile.ZipFile(target, "w", zipfile.ZIP_STORED) as bundle:
             for item in items:
-                if not isinstance(item, dict):
-                    continue
+                job["done"] = job.get("done", 0) + 1
                 filename = str(item.get("filename") or "").strip()
                 if not filename:
                     continue
@@ -469,6 +499,7 @@ async def storyboard_batch_download(request):
                 source = _find_storyboard_video(folder, filename) if folder is not None else None
                 if source is None:
                     missing += 1
+                    job["missing"] = missing
                     continue
                 label = str(item.get("label") or "").strip()
                 name = f"{label}_{source.name}" if label else source.name
@@ -480,24 +511,98 @@ async def storyboard_batch_download(request):
                 used.add(name)
                 bundle.write(source, name)
                 added += 1
-        return target, added, missing
-
-    try:
-        target, added, missing = await asyncio.to_thread(build)
+                job["added"] = added
+        job["added"] = added
+        job["missing"] = missing
+        job["done"] = len(items)
+        if not added:
+            job["state"] = "empty"
+            _safe_unlink(target)
+            return
+        job["target"] = str(target)
+        job["name"] = target.name
+        job["size"] = target.stat().st_size
+        job["state"] = "done"
     except Exception as error:  # noqa: BLE001
-        return web.json_response({"ok": False, "message": f"打包失败：{error}"}, status=500)
-    if not added:
-        try:
-            target.unlink()
-        except OSError:
-            pass
-        return web.json_response({"ok": False, "message": "这些视频都不在服务器上了"}, status=404)
+        job["state"] = "error"
+        job["error"] = f"打包失败：{error}"
+        _safe_unlink(target)
+
+
+@PromptServer.instance.routes.post("/storyboard/batch-download")
+async def storyboard_batch_download(request):
+    """启动后台打包任务并立刻返回任务号。
+
+    200+ 个成片要读几十 GB，一次请求等打包完会被 pod 网关超时掐断；
+    改成「先返回任务号 → 前端轮询进度 → 打包好再单独下载」。
+    """
+    try:
+        data = await request.json()
+    except Exception:  # noqa: BLE001 - 请求体异常按缺参处理
+        data = {}
+    items = data.get("items") if isinstance(data, dict) else None
+    if not isinstance(items, list) or not items:
+        return web.json_response({"ok": False, "message": "没有要打包的视频"}, status=400)
+    clean = [
+        item for item in items if isinstance(item, dict) and str(item.get("filename") or "").strip()
+    ]
+    if not clean:
+        return web.json_response({"ok": False, "message": "没有要打包的视频"}, status=400)
+    _prune_batch_jobs()
+    _cleanup_batch_files()
+    job_id = uuid.uuid4().hex[:12]
+    _BATCH_JOBS[job_id] = {
+        "state": "building",
+        "started": time.time(),
+        "total": len(clean),
+        "done": 0,
+        "added": 0,
+        "missing": 0,
+    }
+    threading.Thread(target=_build_batch_zip, args=(job_id, clean), daemon=True).start()
+    return web.json_response({"ok": True, "job": job_id, "total": len(clean)})
+
+
+@PromptServer.instance.routes.get("/storyboard/batch-download/status")
+async def storyboard_batch_download_status(request):
+    job_id = str(request.query.get("job") or "").strip()
+    job = _BATCH_JOBS.get(job_id)
+    if job is None:
+        return web.json_response({"ok": False, "message": "打包任务不存在或已过期，请重新点下载"}, status=404)
+    return web.json_response(
+        {
+            "ok": True,
+            "state": job.get("state", "building"),
+            "total": job.get("total", 0),
+            "done": job.get("done", 0),
+            "added": job.get("added", 0),
+            "missing": job.get("missing", 0),
+            "size": job.get("size", 0),
+            "name": job.get("name", ""),
+            "error": job.get("error", ""),
+        }
+    )
+
+
+@PromptServer.instance.routes.get("/storyboard/batch-download/file")
+async def storyboard_batch_download_file(request):
+    job_id = str(request.query.get("job") or "").strip()
+    job = _BATCH_JOBS.get(job_id)
+    if job is None:
+        return web.json_response({"ok": False, "message": "打包任务不存在或已过期，请重新点下载"}, status=404)
+    if job.get("state") != "done" or not job.get("target"):
+        return web.json_response({"ok": False, "message": "还没有打包完成"}, status=409)
+    target = Path(job["target"])
+    if not target.is_file():
+        return web.json_response({"ok": False, "message": "打包文件已被清理，请重新点下载"}, status=404)
     headers = {
         "Content-Disposition": f'attachment; filename="{target.name}"',
         "Cache-Control": "no-store",
-        "X-Storyboard-Added": str(added),
-        "X-Storyboard-Missing": str(missing),
+        "X-Storyboard-Added": str(job.get("added", 0)),
+        "X-Storyboard-Missing": str(job.get("missing", 0)),
     }
+    # 传完 10 分钟后删掉（Linux 上 unlink 不影响已经打开的句柄，重试下载也够用）
+    threading.Timer(600, _safe_unlink, args=(target,)).start()
     return web.FileResponse(target, headers=headers)
 
 
