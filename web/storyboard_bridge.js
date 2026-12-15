@@ -5,7 +5,7 @@
 const TEXT_WIDGETS = ["text", "prompt", "string"];
 
 /** 桥接模块构建号：面板徽标里一起显示，用来确认浏览器加载的是新代码 */
-export const BRIDGE_BUILD = "20261215a";
+export const BRIDGE_BUILD = "20261216a";
 
 /** 只返回真正参与执行的工作流节点（排除静音 mode 2 与旁路 mode 4） */
 export function getNodes(app) {
@@ -180,7 +180,9 @@ export function autoDetectTargets(app) {
       ) || null;
   }
 
-  const imageNodes = getNodes(app).filter((node) => node.mode !== 2 && hasWidget(node, "image"));
+  const imageNodes = getNodes(app).filter(
+    (node) => node.mode !== 2 && hasWidget(node, "image") && !isKeyframeGuideNode(node)
+  );
   const image =
     imageNodes.find((node) => /LoadImage/i.test(String(node.type || ""))) || imageNodes[0] || null;
 
@@ -202,7 +204,7 @@ export function listNodeOptions(app) {
       .filter((node) => hasWidget(node, "steps") || hasWidget(node, "sampler_name") || hasWidget(node, "noise_seed"))
       .map(option),
     latent: nodes.filter((node) => hasWidget(node, "width") && hasWidget(node, "height")).map(option),
-    image: nodes.filter((node) => hasWidget(node, "image")).map(option),
+    image: nodes.filter((node) => hasWidget(node, "image") && !isKeyframeGuideNode(node)).map(option),
   };
 }
 
@@ -242,8 +244,17 @@ const IMAGE_INPUT_RE = /^(first_frame|start_image|init_image|image)$/i;
 const FRAME_INPUT_RE = /^(first_frame|start_image|init_image)$/i;
 const IMAGE_TARGET_TYPE_RE = /ImageToVideo|I2V|StartImage|FirstFrame/i;
 
+/** Ref2VA 关键帧锚点槽位标记：选图 LoadImage / Add Guide 都带 properties.sbKeyframeGuide + sbKeyframeSlot */
+const KEYFRAME_GUIDE_FLAG = "sbKeyframeGuide";
+
+function isKeyframeGuideNode(node) {
+  const props = node && node.properties;
+  return !!(props && props[KEYFRAME_GUIDE_FLAG] === true);
+}
+
 /** 这个加载图像节点是不是专供 H3 参考图用的（不能被首帧逻辑占用） */
 function isReferenceLoader(app, loader) {
+  if (isKeyframeGuideNode(loader)) return true;
   const output = Array.isArray(loader.outputs) ? loader.outputs[0] : null;
   const linkIds = (output && Array.isArray(output.links) ? output.links : []) || [];
   return linkIds.some((linkId) => {
@@ -340,6 +351,7 @@ export function ensureImageEntry(app, entry) {
       if (node.mode === 2 || !hasWidget(node, "image") || !/LoadImage/i.test(String(node.type || ""))) {
         return false;
       }
+      if (isKeyframeGuideNode(node)) return false;
       if (isReferenceLoader(app, node)) return false;
       // 只复用完全没接线的加载图，避免把首帧/参考位的图抢过来
       const output = Array.isArray(node.outputs) ? node.outputs[0] : null;
@@ -938,6 +950,8 @@ export function purgeStrayReferenceImages(app, keepNodes = []) {
       const widget = getWidget(node, "image");
       if (!widget) continue;
       const props = node.properties || {};
+      // 关键帧锚点的选图由关键帧逻辑单独清空/启用，不当作游离参考图处理
+      if (props[KEYFRAME_GUIDE_FLAG] === true) continue;
       const marked = props.sbReferenceLoader || props.sbRefSlot != null || props.sbFrame;
       // 没打过标记、也不是只喂参考链的窗口（别的分支在用的图）不动
       if (!marked && !feedsReferenceChain(app, node)) continue;
@@ -1647,6 +1661,151 @@ export function clearReferenceSlot(app, slot, removeNode = false) {
   return true;
 }
 
+/**
+ * 画布上的 Ref2VA 关键帧锚点槽位：按 properties.sbKeyframeGuide + sbKeyframeSlot 定位，
+ * 不依赖固定节点 id（用户保存 / 重排后 id 可能变化）。
+ * 返回 [{ slot, loader, guide }]，按 sbKeyframeSlot 升序。
+ */
+export function keyframeGuideSlots(app) {
+  const slots = new Map();
+  for (const node of getAllNodes(app)) {
+    if (!isKeyframeGuideNode(node)) continue;
+    const slot = Number(node.properties.sbKeyframeSlot);
+    if (!Number.isInteger(slot) || slot < 0) continue;
+    if (!slots.has(slot)) slots.set(slot, { slot, loader: null, guide: null });
+    const item = slots.get(slot);
+    const type = String(node.type || "");
+    if (/LoadImage/i.test(type)) {
+      item.loader = item.loader || node;
+    } else if (/AddGuide/i.test(type) || hasWidget(node, "frame_idx")) {
+      item.guide = item.guide || node;
+    }
+  }
+  return [...slots.values()].sort((a, b) => a.slot - b.slot);
+}
+
+/** 关键帧锚点全部复位：选图清空 + Bypass（mode=4），Add Guide 也 Bypass */
+export function clearKeyframeGuides(app) {
+  let cleared = 0;
+  for (const node of getAllNodes(app)) {
+    if (!isKeyframeGuideNode(node)) continue;
+    const type = String(node.type || "");
+    if (/LoadImage/i.test(type)) {
+      const widget = getWidget(node, "image");
+      if (widget && String(widget.value || "").trim()) {
+        widget.value = "";
+        cleared += 1;
+      }
+      if (node.mode !== 4) {
+        node.mode = 4;
+        cleared += 1;
+      }
+      markDirty(app, node);
+    } else if (/AddGuide/i.test(type) || hasWidget(node, "frame_idx")) {
+      // 旁路后把上一镜的 frame_idx 也归零，避免切镜时残留旧帧号
+      const frameWidget = getWidget(node, "frame_idx");
+      if (frameWidget && Number(frameWidget.value) !== 0) {
+        frameWidget.value = 0;
+        cleared += 1;
+      }
+      if (node.mode !== 4) {
+        node.mode = 4;
+        cleared += 1;
+      }
+      markDirty(app, node);
+    }
+  }
+  return cleared;
+}
+
+/** 写一个关键帧锚点槽位：选图 LoadImage 写文件、Add Guide 写 frame_idx，两个节点都设 Active（mode=0） */
+export function writeKeyframeGuide(app, slot, filename, frameIdx) {
+  const label = `关键帧锚点槽位 ${Number(slot && slot.slot) + 1}`;
+  const alias = String(filename || "").trim();
+  if (!alias) return { ok: false, message: `${label}：图片名为空` };
+  if (!slot || !slot.loader || !slot.guide) {
+    return { ok: false, message: `${label}：画布上缺少选图或 Add Guide 节点` };
+  }
+  const frame = Number(frameIdx);
+  if (!Number.isInteger(frame) || frame < 0) {
+    return { ok: false, message: `${label}：frame_idx 不是非负整数（${frameIdx}）` };
+  }
+  if (!setNodeImage(app, slot.loader, alias)) {
+    return { ok: false, message: `${label}：选图节点写不进图片` };
+  }
+  const widget = getWidget(slot.guide, "frame_idx");
+  if (!widget) return { ok: false, message: `${label}：Add Guide 没有 frame_idx 控件` };
+  widget.value = frame;
+  try {
+    if (typeof widget.callback === "function") {
+      widget.callback(
+        frame,
+        slot.guide.graph && slot.guide.graph.canvas ? slot.guide.graph.canvas : undefined,
+        slot.guide,
+        [0, 0],
+        null
+      );
+    }
+  } catch (error) {
+    /* 自定义节点 callback 参数不一致，忽略 */
+  }
+  try {
+    if (typeof slot.guide.onWidgetChanged === "function") {
+      slot.guide.onWidgetChanged("frame_idx", frame, undefined, widget);
+    }
+  } catch (error) {
+    /* 同上 */
+  }
+  slot.loader.mode = 0;
+  slot.guide.mode = 0;
+  markDirty(app, slot.loader);
+  markDirty(app, slot.guide);
+  return { ok: true };
+}
+
+/**
+ * 关键帧锚点回读：expected 是 [{ slot, filename, frameIdx }]；
+ * 未在 expected 里的槽位必须已清空且 Bypass。返回问题列表（空数组 = 全部对上）。
+ */
+export function verifyKeyframeGuides(app, expected) {
+  const problems = [];
+  const slots = keyframeGuideSlots(app);
+  const want = Array.isArray(expected) ? expected : [];
+  const bySlot = new Map(slots.map((slot) => [Number(slot.slot), slot]));
+  want.forEach((item, index) => {
+    const slotNo = Number(item && item.slot);
+    const slot = bySlot.get(slotNo);
+    const label = `关键帧槽位 ${Number.isFinite(slotNo) ? slotNo + 1 : index + 1}`;
+    if (!slot || !slot.loader || !slot.guide) {
+      problems.push(`${label} 缺少选图或 Add Guide 节点`);
+      return;
+    }
+    const image = getWidget(slot.loader, "image");
+    const actual = image ? String(image.value || "") : "";
+    if (actual !== String(item.filename || "")) {
+      problems.push(`${label} 选图是「${actual || "空"}」，应为「${item.filename}」`);
+    }
+    if (slot.loader.mode !== 0) problems.push(`${label} 选图节点没启用`);
+    const widget = getWidget(slot.guide, "frame_idx");
+    const actualFrame = widget ? Number(widget.value) : NaN;
+    if (!Number.isInteger(actualFrame) || actualFrame !== Number(item.frameIdx)) {
+      problems.push(`${label} frame_idx 是 ${widget ? widget.value : "无"}，应为 ${item.frameIdx}`);
+    }
+    if (slot.guide.mode !== 0) problems.push(`${label} Add Guide 没启用`);
+  });
+  slots.forEach((slot) => {
+    if (want.some((item) => Number(item && item.slot) === Number(slot.slot))) return;
+    const label = `关键帧槽位 ${slot.slot + 1}`;
+    const image = slot.loader ? getWidget(slot.loader, "image") : null;
+    if (image && String(image.value || "").trim()) {
+      problems.push(`${label} 残留图片「${image.value}」`);
+    }
+    if (slot.loader && slot.loader.mode !== 4) problems.push(`${label} 选图未 Bypass`);
+    if (slot.guide && slot.guide.mode !== 4) problems.push(`${label} Add Guide 未 Bypass`);
+  });
+  return problems;
+}
+
 function isLoaderFree(loader) {
   const output = Array.isArray(loader.outputs) ? loader.outputs[0] : null;
   const links = (output && Array.isArray(output.links) ? output.links : []) || [];
@@ -1668,6 +1827,7 @@ function pickFreeLoader(app, slot) {
           /LoadImage/i.test(String(node.type || "")) &&
           hasWidget(node, "image") &&
           node.mode !== 2 &&
+          !isKeyframeGuideNode(node) &&
           isLoaderFree(node)
       )
       .sort((a, b) => {

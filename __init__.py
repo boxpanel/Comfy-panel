@@ -18,6 +18,7 @@
 import asyncio
 import logging
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -34,7 +35,7 @@ from server import PromptServer
 WEB_DIRECTORY = "./web"
 
 # 版本号：与 pyproject.toml 的 [project] version 保持一致，发版时一起改
-__version__ = "0.53.79"
+__version__ = "0.53.80"
 
 PLUGIN_DIR = Path(__file__).parent
 
@@ -434,6 +435,165 @@ async def storyboard_ref_video(request):
     except Exception as error:  # noqa: BLE001
         return web.json_response({"ok": False, "message": f"转存视频失败：{error}"})
     return web.json_response({"ok": True, "name": target.name, "source": source.name})
+
+
+# ---------------- Ref2VA 关键帧锚点：服务器 ffmpeg 自动抽帧 ----------------
+
+_KEYFRAME_ROLE_RE = re.compile(r"[^A-Za-z0-9_-]+")
+_KEYFRAME_ROLES = {"first", "last", "keyframe"}
+
+
+def _safe_keyframe_role(role):
+    text = _KEYFRAME_ROLE_RE.sub("_", str(role or "").strip().lower()).strip("_")
+    return text if text in _KEYFRAME_ROLES else "keyframe"
+
+
+def _extract_video_frame(source, target, frame_idx=None, time_sec=None):
+    """用 ffmpeg 从视频抽一帧保存到 target。返回 (ok, message)。"""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return False, "服务器没有安装 ffmpeg，无法自动抽帧"
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        return False, f"无法创建关键帧目录：{error}"
+    temp_target = target.with_name(f".{target.stem}.{uuid.uuid4().hex[:6]}.png")
+    if frame_idx is not None:
+        cmd = [
+            ffmpeg,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-i",
+            str(source),
+            "-vf",
+            f"select=eq(n\\,{int(frame_idx)})",
+            "-frames:v",
+            "1",
+            "-f",
+            "image2",
+            str(temp_target),
+        ]
+    else:
+        at = max(0.0, float(time_sec or 0))
+        cmd = [
+            ffmpeg,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-ss",
+            f"{at:.3f}",
+            "-i",
+            str(source),
+            "-frames:v",
+            "1",
+            "-f",
+            "image2",
+            str(temp_target),
+        ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        _safe_unlink(temp_target)
+        return False, "ffmpeg 抽帧超时"
+    except Exception as error:  # noqa: BLE001
+        _safe_unlink(temp_target)
+        return False, f"ffmpeg 运行失败：{error}"
+    if proc.returncode != 0 or not temp_target.is_file() or temp_target.stat().st_size == 0:
+        _safe_unlink(temp_target)
+        lines = (proc.stderr or proc.stdout or "").strip().splitlines()
+        detail = lines[-1][:200] if lines else ""
+        return False, f"ffmpeg 抽帧失败{('：' + detail) if detail else ''}"
+    try:
+        os.replace(temp_target, target)
+    except OSError as error:
+        _safe_unlink(temp_target)
+        return False, f"关键帧写入失败：{error}"
+    return True, ""
+
+
+@PromptServer.instance.routes.post("/storyboard/keyframe/extract")
+async def storyboard_keyframe_extract(request):
+    """从上一段成片抽关键帧到 input/keyframes/KF_<shot>_<role>.png。
+
+    只允许读取 ComfyUI 的 input / output / temp 目录（沿用 _inside 白名单限制），
+    不接受任意绝对路径，避免被当成服务器文件读取接口。
+    """
+    try:
+        data = await request.json()
+    except Exception:  # noqa: BLE001 - 请求体异常按缺参处理
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    filename = str(data.get("filename") or "").strip()
+    if not filename:
+        return web.json_response({"ok": False, "message": "缺少上一段成片文件名"}, status=400)
+    if Path(filename).suffix.lower() not in VIDEO_SUFFIXES:
+        return web.json_response({"ok": False, "message": "只允许从视频文件抽帧"}, status=400)
+    kind = str(data.get("type") or "output").strip() or "output"
+    if kind not in ("input", "output", "temp"):
+        return web.json_response({"ok": False, "message": "视频目录类型不合法"}, status=400)
+    root = _folder_root(kind)
+    subfolder = str(data.get("subfolder") or "").strip()
+    folder = _inside(root, subfolder) if subfolder else root.resolve()
+    if folder is None or not folder.is_dir():
+        return web.json_response({"ok": False, "message": "视频子目录不合法"}, status=400)
+    source = _find_storyboard_video(folder, filename)
+    if source is None:
+        return web.json_response({"ok": False, "message": "上一段成片不在服务器上（可能已被清理）"})
+    role = _safe_keyframe_role(data.get("role"))
+    try:
+        shot = int(data.get("shot")) if data.get("shot") not in (None, "") else 0
+    except (TypeError, ValueError):
+        shot = 0
+    if shot > 0:
+        shot_label = str(shot)
+    else:
+        # 没传镜号时用单元号兜底，保证文件名稳定且不含路径字符
+        shot_label = _KEYFRAME_ROLE_RE.sub("_", str(data.get("unit") or "").strip()).strip("_") or "0"
+    raw_frame = data.get("frameIdx")
+    frame_idx = None
+    if raw_frame not in (None, ""):
+        try:
+            frame_idx = int(raw_frame)
+        except (TypeError, ValueError):
+            return web.json_response({"ok": False, "message": "frameIdx 不是整数"}, status=400)
+        if frame_idx < 0:
+            return web.json_response({"ok": False, "message": "frameIdx 不能为负数"}, status=400)
+        if frame_idx > 100000:
+            return web.json_response({"ok": False, "message": "frameIdx 超出合理范围"}, status=400)
+    time_sec = 0.0
+    try:
+        if data.get("timeSec") not in (None, ""):
+            time_sec = max(0.0, float(data.get("timeSec")))
+    except (TypeError, ValueError):
+        time_sec = 0.0
+    if frame_idx is None:
+        frame_idx = int(round(time_sec * 24))
+    # 同一镜同一 role 有多张关键帧时前端传 variant（如 f48），避免文件名互相覆盖
+    variant = _KEYFRAME_ROLE_RE.sub("_", str(data.get("variant") or "").strip()).strip("_")
+    suffix = f"_{variant}" if variant else ""
+    out_name = f"KF_{shot_label}_{role}{suffix}.png"
+    target = Path(folder_paths.get_input_directory()) / "keyframes" / out_name
+    ok, message = await asyncio.to_thread(_extract_video_frame, source, target, frame_idx, time_sec)
+    if not ok:
+        return web.json_response({"ok": False, "message": message})
+    relative = f"keyframes/{out_name}"
+    LOGGER.info("[分镜面板] 关键帧抽帧：%s 第 %s 帧 -> %s", source.name, frame_idx, relative)
+    return web.json_response(
+        {
+            "ok": True,
+            "name": relative,
+            "file": out_name,
+            "frameIdx": frame_idx,
+            "timeSec": time_sec,
+            "role": role,
+            "shot": shot,
+            "source": source.name,
+        }
+    )
 
 
 # ---------------- 批量下载：后台打包 + 进度轮询 ----------------

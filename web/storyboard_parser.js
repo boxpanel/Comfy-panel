@@ -657,7 +657,8 @@ const PROMPT_SECTIONS = [
   "overall_soundscape",
   "non_diegetic_music",
 ];
-// summary 前缀：出包端会写 [reference generation] / [keyframe completion] / [video continuation] 等，
+// summary 前缀：出包端会写 [reference generation] / [keyframe completion] / [video continuation]
+// 以及 `+` 组合（如 [video continuation + keyframe completion + reference generation + audio reference]），
 // 也可能整段不写前缀；这里只剥掉任意方括号标签，不限定种类
 const SUMMARY_PREFIX_RE = /^\[[^\]\n]{1,120}\]\s*/;
 const STRUCT_CODE_RE = "(?:ST|T-P|T|RA|R|C|S|P|G|E|A|V|X)-\\d{2}[a-zA-Z]?(?:-E\\d)?";
@@ -713,6 +714,43 @@ function parsePictureBindings(line) {
     if (!code && !head) continue;
     found.push({ picture: Number(match[1]), code, name: head, label: label || head, kind });
   }
+  return found.sort((a, b) => a.picture - b.picture);
+}
+
+/** 13b 段头的新版「关键帧锚点」行：
+ *  `<Picture 6> 镜219 首帧 frame=0 time=0.000s plates/KF_S219_first.png · <Picture 7> …`
+ *  → [{ picture, shot, role, roleText, frameIdx, timeSec, file }]
+ *  这里的 [Shot k] / 镜号是段内或全片镜号都只作核对，不参与挂图顺序（顺序以 14 清单为准）
+ */
+function parseKeyframeAnchors(line) {
+  const found = [];
+  const parts = String(line || "").split(/(?=\s*<Picture\s+\d+>)/);
+  parts.forEach((part) => {
+    const match = part.match(/<Picture\s+(\d+)>\s*([\s\S]*)$/);
+    if (!match) return;
+    const rest = match[2].trim().replace(/[·|｜、，,\s]+$/, "");
+    const shotMatch = rest.match(/镜\s*(\d+)/);
+    const frameMatch = rest.match(/frame\s*=\s*(-?\d+)/i);
+    const timeMatch = rest.match(/time\s*=\s*(-?\d+(?:\.\d+)?)\s*s?/i);
+    const fileMatch = rest.match(/([^\s·]+\.(?:png|jpe?g|webp|bmp|tiff?))\s*$/i);
+    const roleText = rest
+      .replace(/^镜\s*\d+\s*/, "")
+      .replace(/\bframe\s*=\s*-?\d+/i, "")
+      .replace(/\btime\s*=\s*-?\d+(?:\.\d+)?\s*s?/i, "")
+      .replace(/[^\s·]+\.(?:png|jpe?g|webp|bmp|tiff?)\s*$/i, "")
+      .replace(/[·|｜、，,\s]+$/, "")
+      .trim();
+    const role = /首帧/.test(roleText) ? "first" : /尾帧/.test(roleText) ? "last" : "keyframe";
+    found.push({
+      picture: Number(match[1]),
+      shot: shotMatch ? Number(shotMatch[1]) : 0,
+      role,
+      roleText,
+      frameIdx: frameMatch ? Number(frameMatch[1]) : null,
+      timeSec: timeMatch ? Number(timeMatch[1]) : null,
+      file: fileMatch ? fileMatch[1] : "",
+    });
+  });
   return found.sort((a, b) => a.picture - b.picture);
 }
 
@@ -917,7 +955,8 @@ export function parseBindingManifest(text) {
  * 返回 { version, project, episode, imageLimit, kinds, assets, segments, shots,
  *        missing, broken, errors, warnings }
  *   segments / shots 的值是 pictures 数组，**数组顺序就是挂图顺序**，
- *   每张图：{ index, tag, assetId, kind, name, file, exists, sha1 }
+ *   每张图：{ index, tag, assetId, kind, name, file, exists, sha1, role, shot, source, frameIdx, timeSec, guide }
+ *   kind="关键帧" 的图（Ref2VA 关键帧锚点）由 14 清单排在普通参考图之后，assetId 不要求在 assets 里
  *   broken：段号 / 镜号 → 第一条结构错误（面板直接按这条中止，不做降级）
  */
 export function parseAttachManifest(text) {
@@ -940,10 +979,11 @@ export function parseAttachManifest(text) {
   });
   const missing = Array.isArray(data.missing) ? data.missing : [];
   if (missing.length) warnings.push(`清单自报 ${missing.length} 张图缺失`);
+  const KEYFRAME_KIND = "关键帧";
   const imageLimit = Number(data.imageLimit) || 9;
-  const kinds = (Array.isArray(data.kinds) && data.kinds.length ? data.kinds : ["角色", "场景", "道具", "其他"]).map(
-    (item) => String(item)
-  );
+  const kinds = (
+    Array.isArray(data.kinds) && data.kinds.length ? data.kinds : ["角色", "场景", "道具", "其他", KEYFRAME_KIND]
+  ).map((item) => String(item));
   const kindSet = new Set(kinds);
   if (Number(data.version) && Number(data.version) !== 1) {
     warnings.push(`挂图清单版本 ${data.version}，面板按 v1 读取`);
@@ -976,6 +1016,7 @@ export function parseAttachManifest(text) {
       const assetId = String(pic.assetId || "").trim();
       const kind = String(pic.kind || "").trim();
       const index = pictures.length + 1;
+      const isKeyframe = kind === KEYFRAME_KIND;
       // 数组顺序就是挂图顺序；index 只是回执，必须严格 1..N（缺了或跳号都算清单结构错误）
       if (pic.index == null) {
         fail(`${label} 第 ${index} 张没有 index（图位必须写 1..N）`);
@@ -984,9 +1025,17 @@ export function parseAttachManifest(text) {
       }
       if (!file) fail(`${label} 第 ${index} 张没有 file（清单必须写文件名）`);
       if (!assetId) fail(`${label} 第 ${index} 张没有 assetId`);
-      else if (!assetCodes.has(assetId)) fail(`${label} 第 ${index} 张的素材编号 ${assetId} 不在 assets 里`);
+      // 关键帧的 assetId 是 KF-xxx 这类锚点标识，不在 assets 素材表里，不能按普通素材校验
+      else if (!isKeyframe && !assetCodes.has(assetId)) fail(`${label} 第 ${index} 张的素材编号 ${assetId} 不在 assets 里`);
       if (!kind) fail(`${label} 第 ${index} 张没有 kind`);
-      else if (!kindSet.has(kind)) fail(`${label} 第 ${index} 张的类别「${kind}」不在 kinds 白名单（${kinds.join("/")}）`);
+      else if (!isKeyframe && !kindSet.has(kind)) fail(`${label} 第 ${index} 张的类别「${kind}」不在 kinds 白名单（${kinds.join("/")}）`);
+      if (isKeyframe) {
+        const rawFrame = pic.frameIdx;
+        const frameIdx = Number(rawFrame);
+        if (rawFrame == null || rawFrame === "" || !Number.isInteger(frameIdx) || frameIdx < 0) {
+          fail(`${label} 第 ${index} 张关键帧的 frameIdx 不是非负整数：${rawFrame}`);
+        }
+      }
       if (file && files.has(file.toLowerCase())) fail(`${label} 第 ${index} 张重复挂同一张图：${file}`);
       if (file) files.add(file.toLowerCase());
       if (!file && !name && !assetId) warnings.push(`${label} 第 ${index} 条是空图位`);
@@ -1000,6 +1049,20 @@ export function parseAttachManifest(text) {
         // 出包端可选字段：exists / sha1 非空时面板会去服务器上核对
         exists: pic.exists == null ? null : !!pic.exists,
         sha1: typeof pic.sha1 === "string" ? pic.sha1.trim() : "",
+        // Ref2VA 关键帧锚点字段（普通图留空，不影响旧代码）
+        role: String(pic.role || ""),
+        shot: Number.isFinite(Number(pic.shot)) ? Number(pic.shot) : 0,
+        source: String(pic.source || ""),
+        frameIdx: pic.frameIdx == null ? null : Number(pic.frameIdx),
+        timeSec: pic.timeSec == null ? null : Number(pic.timeSec),
+        guide:
+          pic.guide && typeof pic.guide === "object"
+            ? {
+                node: String(pic.guide.node || ""),
+                frameIdx: pic.guide.frameIdx == null ? null : Number(pic.guide.frameIdx),
+                needsRefImagesSlot: !!pic.guide.needsRefImagesSlot,
+              }
+            : null,
       });
     });
     if (pictures.length > imageLimit) {
@@ -1058,15 +1121,29 @@ export function parseAttachManifest(text) {
  * 不按素材编号换图——清单写的是哪一张，就必须挂哪一张。
  */
 export function findPictureEntry(pic, entries) {
-  const file = String((pic && pic.file) || "").trim().toLowerCase();
+  const file = String((pic && pic.file) || "").trim().replace(/\\/g, "/").toLowerCase();
   if (!file) return null;
   const list = Array.isArray(entries) ? entries : [];
-  const exact = list.find((entry) => entry && entry.image && String(entry.name).toLowerCase() === file);
+  const base = file.split("/").pop() || file;
+  const stemOf = (value) => String(value || "").toLowerCase().replace(/\.[^./]+$/, "");
+  const pathOf = (entry) => String((entry && entry.path) || "").replace(/\\/g, "/").toLowerCase();
+  const exact = list.find(
+    (entry) =>
+      entry &&
+      entry.image &&
+      (String(entry.name || "").toLowerCase() === file ||
+        String(entry.name || "").toLowerCase() === base ||
+        pathOf(entry) === file ||
+        pathOf(entry).endsWith(`/${file}`))
+  );
   if (exact) return exact;
-  const stem = file.replace(/\.[^./]+$/, "");
+  const stem = stemOf(base);
   return (
     list.find(
-      (entry) => entry && entry.image && String(entry.name).toLowerCase().replace(/\.[^./]+$/, "") === stem
+      (entry) =>
+        entry &&
+        entry.image &&
+        (stemOf(entry.name) === stem || stemOf(pathOf(entry).split("/").pop()) === stem)
     ) || null
   );
 }
@@ -1113,20 +1190,48 @@ export function checkAttachAgainstDoc(doc, manifest) {
         );
       }
       const binds = Array.isArray(unit.assetBindings) ? unit.assetBindings : [];
-      if (binds.length && binds.length !== pics.length) {
-        issues.push(`段 ${unit.segment} 图数不一致：13b ${binds.length} / 14 ${pics.length}`);
+      // 13b 的「素材绑定」行不含关键帧；14 的 pictures 末尾可能带 kind="关键帧" 的锚点图
+      const refPics = pics.filter((pic) => pic.kind !== "关键帧");
+      if (binds.length && binds.length !== refPics.length) {
+        issues.push(`段 ${unit.segment} 图数不一致：13b ${binds.length} / 14 ${refPics.length}`);
         return;
       }
       // 13b 的绑定行有时只写名字（没有编号），有编号的才逐位对
       const mismatched = binds.findIndex((bind, index) => {
         const code = String((bind && bind.code) || "").toUpperCase();
-        const mid = String((pics[index] && pics[index].assetId) || "").toUpperCase();
+        const mid = String((refPics[index] && refPics[index].assetId) || "").toUpperCase();
         return !!code && code !== mid;
       });
       if (mismatched >= 0) {
         issues.push(
-          `段 ${unit.segment} 第 ${mismatched + 1} 张图位顺序不一致：13b ${binds[mismatched].code} / 14 ${pics[mismatched].assetId}`
+          `段 ${unit.segment} 第 ${mismatched + 1} 张图位顺序不一致：13b ${binds[mismatched].code} / 14 ${refPics[mismatched].assetId}`
         );
+      }
+      // 关键帧锚点：13b 段头 `- 关键帧锚点：` 行与 14 的 kind="关键帧" 项必须对得上
+      const docAnchors = Array.isArray(unit.keyframeAnchors) ? unit.keyframeAnchors : [];
+      const manAnchors = pics.filter((pic) => pic.kind === "关键帧");
+      if (docAnchors.length !== manAnchors.length) {
+        issues.push(`段 ${unit.segment} 关键帧数量不一致：13b ${docAnchors.length} / 14 ${manAnchors.length}`);
+      } else if (docAnchors.length) {
+        const badIndex = docAnchors.findIndex((anchor, index) => {
+          const pic = manAnchors[index];
+          if (!pic) return true;
+          if (Number(anchor.picture) !== Number(pic.index)) return true;
+          const anchorFrame = anchor.frameIdx == null ? NaN : Number(anchor.frameIdx);
+          const picFrame = Number(pic.frameIdx);
+          if (Number.isFinite(anchorFrame) && anchorFrame !== picFrame) return true;
+          const anchorFile = String(anchor.file || "").replace(/\\/g, "/").split("/").pop().toLowerCase();
+          const picFile = String(pic.file || "").replace(/\\/g, "/").split("/").pop().toLowerCase();
+          if (anchorFile && picFile && anchorFile !== picFile) return true;
+          return false;
+        });
+        if (badIndex >= 0) {
+          const anchor = docAnchors[badIndex] || {};
+          const pic = manAnchors[badIndex] || {};
+          issues.push(
+            `段 ${unit.segment} 第 ${badIndex + 1} 个关键帧不一致：13b <Picture ${anchor.picture || "?"}> ${anchor.file || ""} frame=${anchor.frameIdx} / 14 <Picture ${pic.index || "?"}> ${pic.file || ""} frame=${pic.frameIdx}`
+          );
+        }
       }
     });
   } else if (shotUnits.length) {
@@ -1171,7 +1276,7 @@ function validateSegmentUnits(units, warnings) {
     if (nominal && duration && Math.abs(nominal / 24 - duration) > 0.06) {
       warnings.push(`${unit.id} 段头 ${nominal} 帧 ÷ 24 = ${(nominal / 24).toFixed(2)} 秒，与写的 ${duration} 秒不符`);
     }
-    const limit = (unit.assetBindings || []).length;
+    const limit = (unit.assetBindings || []).length + (unit.keyframeAnchors || []).length;
     if (limit) {
       const over = new Set();
       String(`${body} ${(unit.sections && unit.sections.subject_definitions) || ""}`).replace(
@@ -1330,6 +1435,8 @@ function parseStructuredPromptPack(text) {
     );
     const bind = block.match(/^[-*]?\s*(?:素材绑定|素材)[：:]\s*(.+)$/m);
     const voice = block.match(/^[-*]?\s*音色绑定[：:]\s*(.+)$/m);
+    const anchorLine = block.match(/^[-*]?\s*关键帧锚点[：:]\s*(.+)$/m);
+    const keyframeAnchors = anchorLine ? parseKeyframeAnchors(anchorLine[1]) : [];
 
     let nominal = meta ? Number(meta[3]) : 0;
     // 分段投喂包把「13.0 秒」写在段标题括号里
@@ -1433,6 +1540,8 @@ function parseStructuredPromptPack(text) {
       continuityFromPrev,
       // 素材绑定行的原始图位（名字可能没有编号，导入 09 后按名字补编号）
       assetBindings: pictures,
+      // 13b 段头「关键帧锚点」行（Ref2VA；挂图顺序仍以 14 清单为准）
+      keyframeAnchors,
       sceneName: meta ? meta[1].trim() : title,
       durationText: nominal ? `${nominal} 秒` : "",
       duration: nominal,
