@@ -35,7 +35,7 @@ from server import PromptServer
 WEB_DIRECTORY = "./web"
 
 # 版本号：与 pyproject.toml 的 [project] version 保持一致，发版时一起改
-__version__ = "0.53.80"
+__version__ = "0.53.81"
 
 PLUGIN_DIR = Path(__file__).parent
 
@@ -448,8 +448,11 @@ def _safe_keyframe_role(role):
     return text if text in _KEYFRAME_ROLES else "keyframe"
 
 
-def _extract_video_frame(source, target, frame_idx=None, time_sec=None):
-    """用 ffmpeg 从视频抽一帧保存到 target。返回 (ok, message)。"""
+def _extract_video_frame(source, target, frame_idx=None, time_sec=None, tail=False):
+    """用 ffmpeg 从视频抽一帧保存到 target。返回 (ok, message)。
+
+    tail=True：抽最后 1 秒并 reverse，取到的第一帧就是源视频的最后一帧（用于 prev_tail）。
+    """
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         return False, "服务器没有安装 ffmpeg，无法自动抽帧"
@@ -458,7 +461,26 @@ def _extract_video_frame(source, target, frame_idx=None, time_sec=None):
     except OSError as error:
         return False, f"无法创建关键帧目录：{error}"
     temp_target = target.with_name(f".{target.stem}.{uuid.uuid4().hex[:6]}.png")
-    if frame_idx is not None:
+    if tail:
+        cmd = [
+            ffmpeg,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-sseof",
+            "-1",
+            "-i",
+            str(source),
+            "-vf",
+            "reverse",
+            "-frames:v",
+            "1",
+            "-f",
+            "image2",
+            str(temp_target),
+        ]
+    elif frame_idx is not None:
         cmd = [
             ffmpeg,
             "-hide_banner",
@@ -542,8 +564,17 @@ async def storyboard_keyframe_extract(request):
         return web.json_response({"ok": False, "message": "视频子目录不合法"}, status=400)
     source = _find_storyboard_video(folder, filename)
     if source is None:
-        return web.json_response({"ok": False, "message": "上一段成片不在服务器上（可能已被清理）"})
+        return web.json_response(
+            {
+                "ok": False,
+                "code": "video_missing",
+                "message": f"上一段成片不在服务器上（可能已被清理）：{filename}",
+            }
+        )
     role = _safe_keyframe_role(data.get("role"))
+    source_kind = str(data.get("source") or "").strip().lower()
+    # prev_tail 的语义是「上一段成片的最后一帧」，不是源视频第 0 帧
+    extract_tail = source_kind == "prev_tail"
     try:
         shot = int(data.get("shot")) if data.get("shot") not in (None, "") else 0
     except (TypeError, ValueError):
@@ -577,11 +608,17 @@ async def storyboard_keyframe_extract(request):
     suffix = f"_{variant}" if variant else ""
     out_name = f"KF_{shot_label}_{role}{suffix}.png"
     target = Path(folder_paths.get_input_directory()) / "keyframes" / out_name
-    ok, message = await asyncio.to_thread(_extract_video_frame, source, target, frame_idx, time_sec)
+    ok, message = await asyncio.to_thread(_extract_video_frame, source, target, frame_idx, time_sec, extract_tail)
     if not ok:
-        return web.json_response({"ok": False, "message": message})
+        code = "ffmpeg_missing" if "ffmpeg" in message and "没有安装" in message else "extract_failed"
+        return web.json_response({"ok": False, "code": code, "message": message})
     relative = f"keyframes/{out_name}"
-    LOGGER.info("[分镜面板] 关键帧抽帧：%s 第 %s 帧 -> %s", source.name, frame_idx, relative)
+    LOGGER.info(
+        "[分镜面板] 关键帧抽帧：%s %s -> %s",
+        source.name,
+        "尾帧" if extract_tail else f"第 {frame_idx} 帧",
+        relative,
+    )
     return web.json_response(
         {
             "ok": True,
@@ -592,6 +629,8 @@ async def storyboard_keyframe_extract(request):
             "role": role,
             "shot": shot,
             "source": source.name,
+            "sourceKind": source_kind,
+            "tail": extract_tail,
         }
     )
 

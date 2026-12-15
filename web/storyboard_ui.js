@@ -20,7 +20,7 @@ import {
   resolveAudioRefs,
   resolveBindingAssets,
   summarize,
-} from "./storyboard_parser.js?v=20261216a";
+} from "./storyboard_parser.js?v=20261216b";
 import {
   applyUnitParams,
   autoDetectTargets,
@@ -85,13 +85,13 @@ import {
   writePlanPromptPrefix,
   writeRuleBridgeText,
   writeH3Shot,
-} from "./storyboard_bridge.js?v=20261216a";
+} from "./storyboard_bridge.js?v=20261216b";
 
 const STORAGE_KEY = "comfy.storyboard.panel.v1";
 const SETTINGS_REV = 3;
 // 面板版本号以插件 __version__ 为准，打开面板时从 /storyboard/version 取；
 // 下面的值只是后端接口不可用时（旧后端 / zip 安装）的占位
-let PANEL_VERSION = `v0.53.80 · 接点 · ${BRIDGE_BUILD}`;
+let PANEL_VERSION = `v0.53.81 · 接点 · ${BRIDGE_BUILD}`;
 const DRAFT_STEPS = 6;
 // 原生 Ref2V 没有 H3 计划节点，草稿靠降像素档：0.25MP 约等于 640×360
 const DRAFT_MEGAPIXELS = 0.25;
@@ -2521,11 +2521,19 @@ export function createStoryboardPanel(root, app) {
   async function extractKeyframePicture(unit, pic, variant = "") {
     const prev = previousUnitAny(unit);
     if (!prev) {
-      return { ok: false, message: `${unit.id} 是第一段，没有上一段成片可抽帧（${pic.file || pic.name || "关键帧"}）` };
+      return {
+        ok: false,
+        code: "prev_not_ready",
+        message: `${unit.id} 是第一段，没有上一段成片可抽帧（${pic.file || pic.name || "关键帧"}）`,
+      };
     }
     const shot = state.shots[prev.id] || state.videos[prev.id];
     if (!shot || !shot.filename) {
-      return { ok: false, message: `上一段 ${prev.id} 还没有成片，无法自动抽取关键帧 ${pic.file || pic.name || ""}` };
+      return {
+        ok: false,
+        code: "prev_not_ready",
+        message: `上一段 ${prev.id} 还没有成片，无法自动抽取关键帧 ${pic.file || pic.name || ""}`,
+      };
     }
     const body = {
       filename: shot.filename,
@@ -2534,6 +2542,8 @@ export function createStoryboardPanel(root, app) {
       unit: unit.id,
       shot: Number(pic.shot) || Number(unit.shotFrom) || 0,
       role: pic.role || "keyframe",
+      // source=prev_tail 时服务端抽上一段成片的最后一帧
+      source: pic.source || "",
       frameIdx: pic.frameIdx == null ? 0 : Number(pic.frameIdx),
       timeSec: pic.timeSec == null ? 0 : Number(pic.timeSec),
       file: pic.file || "",
@@ -2548,31 +2558,46 @@ export function createStoryboardPanel(root, app) {
         body: JSON.stringify(body),
       });
     } catch (error) {
-      return { ok: false, message: `关键帧抽帧请求失败：${error && error.message ? error.message : error}` };
+      return {
+        ok: false,
+        code: "request_failed",
+        message: `关键帧抽帧请求失败：${error && error.message ? error.message : error}`,
+      };
     }
     if (response.status === 404) {
-      return { ok: false, message: "后端不支持关键帧自动抽帧接口（请更新插件并重启 ComfyUI）" };
+      return {
+        ok: false,
+        code: "api_unavailable",
+        message: "后端不支持关键帧自动抽帧接口（请更新插件并重启 ComfyUI）",
+      };
     }
     const data = await response.json().catch(() => null);
     if (!response.ok || !data || !data.ok || !data.name) {
       return {
         ok: false,
+        code: (data && data.code) || (response.ok ? "" : "http_error"),
         message: (data && data.message) || `关键帧抽帧失败（HTTP ${response.status}）`,
       };
     }
     return {
       ok: true,
       data,
-      source: { unitId: prev.id, filename: shot.filename, frameIdx: Number(data.frameIdx) },
+      source: {
+        unitId: prev.id,
+        filename: shot.filename,
+        frameIdx: Number(data.frameIdx),
+        tail: !!data.tail,
+      },
     };
   }
 
   /** 把后端抽出来的关键帧登记成素材库条目（绑定清单里的 file basename，uploadedName 指服务器 keyframes/ 文件） */
-  function registerExtractedKeyframe(unit, pic, data) {
+  function registerExtractedKeyframe(unit, pic, data, sourceMeta = null) {
     const name = String(pic.file || data.file || data.name || "")
       .replace(/\\/g, "/")
       .split("/")
       .pop();
+    const modeText = data.tail ? "上一段尾帧" : `第 ${data.frameIdx} 帧`;
     const entry = {
       name,
       path: `extracted:${unit.id}:${pic.index}:${data.name}`,
@@ -2581,10 +2606,13 @@ export function createStoryboardPanel(root, app) {
       frame: false,
       codes: [],
       units: [],
-      note: `自动抽帧：${data.source || "上一段成片"} 第 ${data.frameIdx} 帧（${pic.role || "关键帧"}）`,
+      note: `自动抽帧：${data.source || "上一段成片"} ${modeText}（${pic.role || "关键帧"}）`,
       uploadedName: data.name,
       uploadedFrameName: "",
       extracted: true,
+      extractedFrom: sourceMeta
+        ? { unitId: sourceMeta.unitId, filename: sourceMeta.filename, frameIdx: sourceMeta.frameIdx, tail: sourceMeta.tail }
+        : null,
     };
     libraryStore.files = [entry, ...libraryStore.files.filter((item) => !(item && item.name === name && item.extracted))];
     verifiedInput.add(data.name);
@@ -2631,8 +2659,8 @@ export function createStoryboardPanel(root, app) {
       if (!file) continue;
       let entry = findPictureEntry(pic, libraryFiles());
       if (entry && entry.extracted) {
-        // 之前抽过：服务器 input 里的文件还在就直接用，容器重启被清掉就重抽
-        if (entry.uploadedName && (await reusableInputName(entry.uploadedName))) continue;
+        // 之前抽过：上游成片没换、服务器 input 文件还在就直接用；被清掉或已失效就重抽
+        if (!entry.extractedDirty && entry.uploadedName && (await reusableInputName(entry.uploadedName))) continue;
         entry = null;
       } else if (entry) {
         // 素材库里有真实文件：交给原上传流程，不拿 ffmpeg 顶替
@@ -2667,29 +2695,54 @@ export function createStoryboardPanel(root, app) {
       const variant = (keyCounts.get(sameKey) || 0) > 1 ? `f${Number(pic.frameIdx) || 0}` : "";
       const result = await extractKeyframePicture(unit, pic, variant);
       if (!result.ok) {
-        return { ok: false, message: `${unit.id} 关键帧 ${file}：${result.message}` };
+        const prev = previousUnitAny(unit);
+        return {
+          ok: false,
+          code: result.code,
+          message: `${unit.id} 关键帧 ${file}${prev ? `（上一段 ${prev.id}）` : ""}：${result.message}`,
+        };
       }
-      registerExtractedKeyframe(unit, pic, result.data);
+      registerExtractedKeyframe(unit, pic, result.data, result.source);
       extracted += 1;
       const roleText = pic.role === "first" ? "首帧" : pic.role === "last" ? "尾帧" : "关键帧";
+      const modeText = result.source.tail ? "尾帧" : `第 ${result.data.frameIdx} 帧`;
       logLine(
-        `${unit.id} 自动抽帧关键帧 ${file} → ${result.data.name}（上一段 ${result.source.unitId} 成片 ${result.source.filename} 第 ${result.data.frameIdx} 帧，${roleText}）`,
+        `${unit.id} 自动抽帧关键帧 ${file} → ${result.data.name}（上一段 ${result.source.unitId} 成片 ${result.source.filename} ${modeText}，${roleText}）`,
         "info"
       );
     }
     return { ok: true, extracted };
   }
 
-  /** 自动模式开跑前：把选中单元里缺的关键帧一次性抽好 */
-  async function prepareKeyframesForUnits(units) {
+  /**
+   * 自动模式开跑前：把选中单元里缺的关键帧尽量一次抽好。
+   * deferDependent=true 时，上一段也在本次自动队列里（会先生成新成片）的单元先跳过，
+   * 避免拿旧的 / 已被清理的上一段成片抽帧，等应用到该段时再抽。
+   */
+  async function prepareKeyframesForUnits(units, options = {}) {
+    const list = units || [];
+    const order = new Map(list.map((unit, index) => [unit.id, index]));
     const failures = [];
+    const deferred = [];
     let extracted = 0;
-    for (const unit of units || []) {
+    for (const unit of list) {
+      if (options.deferDependent) {
+        const prev = previousUnitAny(unit);
+        if (
+          prev &&
+          order.has(prev.id) &&
+          order.get(prev.id) < order.get(unit.id) &&
+          (manifestPictures(unit) || []).some((pic) => pic && pic.kind === KEYFRAME_KIND)
+        ) {
+          deferred.push(unit.id);
+          continue;
+        }
+      }
       const result = await prepareKeyframesForUnit(unit);
       if (!result.ok) failures.push(result.message);
       else extracted += result.extracted || 0;
     }
-    return { failures, extracted };
+    return { failures, extracted, deferred };
   }
 
   /** 原生 Ref2V：把本镜素材按顺序写进 Picture 1..N，多余参考位断开 */
@@ -4559,6 +4612,16 @@ export function createStoryboardPanel(root, app) {
   function recordShot(unitId, video) {
     state.shots[unitId] = video;
     state.videos[unitId] = video;
+    // 这一段的成片更新了：由它尾巴抽出来的关键帧全部作废，下游应用时会重新抽帧
+    let staleKeyframes = 0;
+    libraryFiles().forEach((entry) => {
+      if (entry && entry.extracted && entry.extractedFrom && entry.extractedFrom.unitId === unitId) {
+        entry.uploadedName = "";
+        entry.extractedDirty = true;
+        staleKeyframes += 1;
+      }
+    });
+    if (staleKeyframes) saveLibraryStore();
     const unit = state.doc && state.doc.units.find((item) => item.id === unitId);
     if (!unit) return [];
     const dropped = invalidateDownstream(unit);
@@ -5203,8 +5266,9 @@ export function createStoryboardPanel(root, app) {
       return;
     }
     const scope = autoScope();
-    // 关键帧锚点缺图：开跑前统一让后端 ffmpeg 从上一段成片抽帧，失败就先把原因说清楚
-    const preparedFrames = await prepareKeyframesForUnits(scope.units);
+    // 关键帧锚点缺图：开跑前统一让后端 ffmpeg 从上一段成片抽帧。
+    // 上一段也在本次队列里的单元延后到应用该段时再抽（届时有刚生成的新成片）。
+    const preparedFrames = await prepareKeyframesForUnits(scope.units, { deferDependent: true });
     if (preparedFrames.failures.length) {
       const reason = `自动模式未开始：关键帧锚点准备失败（${preparedFrames.failures
         .slice(0, 2)
@@ -5214,6 +5278,13 @@ export function createStoryboardPanel(root, app) {
       logLine(reason, "err");
       toast("关键帧锚点准备失败，已阻止全自动", "err");
       return;
+    }
+    if (preparedFrames.deferred && preparedFrames.deferred.length) {
+      const who = preparedFrames.deferred.slice(0, 6).join("、");
+      logLine(
+        `关键帧锚点延后抽取：${who}${preparedFrames.deferred.length > 6 ? "…" : ""} 的上一段会在本次自动里先生成，轮到该段应用时再抽帧`,
+        "info"
+      );
     }
     // 清单里没有这一单元 / 这一单元结构有错：开跑前先点出来
     const blocked = [];
