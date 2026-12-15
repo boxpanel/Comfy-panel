@@ -5,7 +5,7 @@
 const TEXT_WIDGETS = ["text", "prompt", "string"];
 
 /** 桥接模块构建号：面板徽标里一起显示，用来确认浏览器加载的是新代码 */
-export const BRIDGE_BUILD = "20261213b";
+export const BRIDGE_BUILD = "20261215a";
 
 /** 只返回真正参与执行的工作流节点（排除静音 mode 2 与旁路 mode 4） */
 export function getNodes(app) {
@@ -1414,7 +1414,7 @@ export function referenceVideoSlots(app) {
  * 值支持 ComfyUI 的 annotated 路径：上一镜输出在 output 目录，
  * 写成 `[output]xxx.mp4` 就能被 VHS_LoadVideo 直接读到，不用复制到 input。
  */
-export function setNodeVideo(app, node, filename) {
+export function setNodeVideo(app, node, filename, options = {}) {
   const widget = node ? getWidget(node, "video") : null;
   if (!widget) return false;
   const alias = String(filename || "");
@@ -1429,19 +1429,24 @@ export function setNodeVideo(app, node, filename) {
   } catch (error) {
     /* 某些前端 callback 参数不一致，忽略 */
   }
-  // H3 参考视频要求 24fps；只取前 5 秒（120 帧），够锁定人物/服装/环境，又不会把显存吃满
+  // H3 参考视频要求 24fps；续接要的是上一段「结尾」状态：只取最后 3—5 秒（默认 5 秒 = 120 帧），
+  // 不是前 5 秒。已知上一段总帧数时用 skip_first_frames = 总帧 − 窗口，把窗口对齐到片尾。
   const rate = getWidget(node, "force_rate");
   if (rate) rate.value = 24;
   const cap = getWidget(node, "frame_load_cap");
-  if (cap) cap.value = 120;
   const skip = getWidget(node, "skip_first_frames");
-  if (skip) skip.value = 0;
+  const tailFrames = Math.max(1, Math.round(Number(options.tailFrames) || 120));
+  const totalFrames = Math.max(0, Math.round(Number(options.totalFrames) || 0));
+  const loadFrames = totalFrames > 0 ? Math.min(tailFrames, totalFrames) : tailFrames;
+  const skipFrames = totalFrames > loadFrames ? totalFrames - loadFrames : 0;
+  if (cap) cap.value = loadFrames;
+  if (skip) skip.value = skipFrames;
   markDirty(app, node);
   return true;
 }
 
 /** 把上一镜的输出视频写到 ref_videos.ref_video_N */
-export function ensureReferenceVideo(app, index, filename) {
+export function ensureReferenceVideo(app, index, filename, options = {}) {
   const alias = String(filename || "").trim();
   if (!alias) return { ok: false, message: "视频名为空" };
   const slots = referenceVideoSlots(app);
@@ -1451,7 +1456,7 @@ export function ensureReferenceVideo(app, index, filename) {
   const loader =
     slot.loader && /LoadVideo/i.test(String(slot.loader.type || "")) ? slot.loader : null;
   if (!loader) return { ok: false, message: `参考视频 ${index + 1} 没有接加载视频节点` };
-  if (!setNodeVideo(app, loader, alias)) return { ok: false, message: "加载视频节点写不进文件" };
+  if (!setNodeVideo(app, loader, alias, options)) return { ok: false, message: "加载视频节点写不进文件" };
   loader.properties = { ...(loader.properties || {}), sbRefVideo: index + 1 };
   loader.mode = 0;
   markDirty(app, loader);

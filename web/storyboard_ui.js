@@ -20,7 +20,7 @@ import {
   resolveAudioRefs,
   resolveBindingAssets,
   summarize,
-} from "./storyboard_parser.js?v=20261213b";
+} from "./storyboard_parser.js?v=20261215a";
 import {
   applyUnitParams,
   autoDetectTargets,
@@ -81,13 +81,13 @@ import {
   writePlanPromptPrefix,
   writeRuleBridgeText,
   writeH3Shot,
-} from "./storyboard_bridge.js?v=20261213b";
+} from "./storyboard_bridge.js?v=20261215a";
 
 const STORAGE_KEY = "comfy.storyboard.panel.v1";
 const SETTINGS_REV = 3;
 // 面板版本号以插件 __version__ 为准，打开面板时从 /storyboard/version 取；
 // 下面的值只是后端接口不可用时（旧后端 / zip 安装）的占位
-let PANEL_VERSION = `v0.53.78 · 接点 · ${BRIDGE_BUILD}`;
+let PANEL_VERSION = `v0.53.79 · 接点 · ${BRIDGE_BUILD}`;
 const DRAFT_STEPS = 6;
 // 原生 Ref2V 没有 H3 计划节点，草稿靠降像素档：0.25MP 约等于 640×360
 const DRAFT_MEGAPIXELS = 0.25;
@@ -3029,10 +3029,21 @@ export function createStoryboardPanel(root, app) {
         message: `上一镜视频读不到（${shot.filename}），已跳过接续${cleared ? "并清空视频位" : ""}`,
       };
     }
-    const result = ensureReferenceVideo(app, 0, staged || annotatedVideoName(shot));
+    // 续接只取上一段最后 3—5 秒：总帧优先用实拍记录的 frames，其次段头对齐帧数，最后按时长×24 估
+    const totalFrames =
+      Number(shot.frames) ||
+      Number(prev.frames) ||
+      Math.round((Number(prev.duration) || 0) * 24) ||
+      0;
+    const result = ensureReferenceVideo(app, 0, staged || annotatedVideoName(shot), {
+      tailFrames: 120,
+      totalFrames,
+    });
     if (!result.ok) return { ok: true, message: `参考视频没接上：${result.message}` };
     lastVideoBound = { unitId: prev.id, filename: shot.filename };
-    return { ok: true, message: `参考视频 ← ${prev.id}${framesNote}` };
+    const tailSec = totalFrames > 0 ? Math.min(5, totalFrames / 24).toFixed(1).replace(/\.0$/, "") : "";
+    const tailNote = tailSec ? `（取末 ${tailSec} 秒）` : "";
+    return { ok: true, message: `参考视频 ← ${prev.id}${tailNote}${framesNote}` };
   }
 
   /** 本镜是否武打：用户手动覆盖优先；自动判断只在「武打自动」勾上时生效 */

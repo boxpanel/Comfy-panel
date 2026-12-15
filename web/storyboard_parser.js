@@ -65,7 +65,7 @@ const TIER_DEFAULTS = {
 // 素材编号：S 角色 / C 服装 / P 道具 / E 场景 / ST 风格 / A 其他，兼容旧的 R / T / G / T-P；
 // V / RA 是参考音频（音色绑定）的编号。
 // 边界不能用 \b：素材文件名是 S-01_sheet_v01.png / E-01_ref_v01.png，下划线也是单词字符
-const ASSET_RE = /(?<![A-Za-z0-9])(?:ST|T-P|T|RA|R|C|S|P|G|E|A|V)-\d{2}[a-zA-Z]?(?:-E\d)?(?![A-Za-z0-9])/gi;
+const ASSET_RE = /(?<![A-Za-z0-9])(?:ST|T-P|T|RA|R|C|S|P|G|E|A|V|X)-\d{2}[a-zA-Z]?(?:-E\d)?(?![A-Za-z0-9])/gi;
 
 /** 统一素材编号大小写：s-04a -> S-04a，t-p01 -> T-P01 */
 export function normalizeAssetCode(code) {
@@ -486,7 +486,7 @@ function extractAssets(text) {
   return found;
 }
 
-const ASSET_CODE_PATTERN = "(?:ST|T-P|T|RA|R|C|S|P|G|E|A|V)-\\d{2}[a-zA-Z]?(?:-E\\d)?";
+const ASSET_CODE_PATTERN = "(?:ST|T-P|T|RA|R|C|S|P|G|E|A|V|X)-\\d{2}[a-zA-Z]?(?:-E\\d)?";
 
 /**
  * 从手册里抽「素材编号 → 中文名」对照表。
@@ -555,7 +555,7 @@ export function normalizeAssetName(value) {
 
 // 「素材绑定」里写的类型 → 编号前缀：名字撞车时靠它挑对（宋阳 → 角色 S-01，不是音色 V-01）
 const ASSET_KIND_PREFIX = {
-  角色: ["S-", "R-"],
+  角色: ["S-", "R-", "X-"],
   人物: ["R-", "S-"],
   服装: ["C-"],
   道具: ["P-", "T-P", "T-"],
@@ -660,7 +660,7 @@ const PROMPT_SECTIONS = [
 // summary 前缀：出包端会写 [reference generation] / [keyframe completion] / [video continuation] 等，
 // 也可能整段不写前缀；这里只剥掉任意方括号标签，不限定种类
 const SUMMARY_PREFIX_RE = /^\[[^\]\n]{1,120}\]\s*/;
-const STRUCT_CODE_RE = "(?:ST|T-P|T|RA|R|C|S|P|G|E|A|V)-\\d{2}[a-zA-Z]?(?:-E\\d)?";
+const STRUCT_CODE_RE = "(?:ST|T-P|T|RA|R|C|S|P|G|E|A|V|X)-\\d{2}[a-zA-Z]?(?:-E\\d)?";
 
 /** 六段式正文 → { subject_definitions, summary, … }（段名后可以直接跟正文，也可以换行） */
 function promptSectionsOf(body) {
@@ -694,14 +694,19 @@ function promptSectionsOf(body) {
  */
 function parsePictureBindings(line) {
   const found = [];
-  const re = /<Picture\s+(\d+)>\s*([^<·|｜、，,\n]*)/g;
+  // 只按 <Picture N> 边界切分：人名里自带中圆点（约翰·康斯坦丁 / 莉娜·佩吉）不能当分隔符
+  const re = /<Picture\s+(\d+)>\s*([^<\n]*)/g;
   let match;
   while ((match = re.exec(String(line || "")))) {
-    const raw = String(match[2] || "").trim();
-    // `宋阳（角色）` / `E-02 正打机位基准图（其他）`
-    const kindMatch = raw.match(/[（(]\s*([^）)]*)\s*[）)]\s*$/);
+    const raw = String(match[2] || "").trim().replace(/[·|｜、，,\s]+$/, "");
+    // `宋阳（角色）` / `E-02 正打机位基准图（其他）` / `莉娜吊顶倒挂位置（其他） A-01`（类别可能在编号前）
+    let kindMatch = raw.match(/[（(]\s*(角色|人物|服装|服饰|道具|物品|场景|环境|风格|其他|群像)\s*[）)]/);
+    if (!kindMatch) kindMatch = raw.match(/[（(]\s*([^）)]*)\s*[）)]\s*$/);
     const kind = kindMatch ? String(kindMatch[1] || "").trim() : "";
-    const head = (kindMatch ? raw.slice(0, kindMatch.index) : raw).replace(/[·|｜、，,\s]+$/, "").trim();
+    const head = (kindMatch ? raw.replace(kindMatch[0], " ") : raw)
+      .replace(/\s+/g, " ")
+      .replace(/[·|｜、，,\s]+$/, "")
+      .trim();
     const codeMatch = head.match(new RegExp(`(${STRUCT_CODE_RE})`, "i"));
     const code = codeMatch ? normalizeAssetCode(codeMatch[1]) : "";
     const label = codeMatch ? head.replace(codeMatch[0], " ").replace(/\s+/g, " ").trim() : head;
@@ -715,14 +720,16 @@ function parsePictureBindings(line) {
  *  → { audio, speaker, name, code }，新包不带 V 编号，code 留空等面板按名字补 */
 function parseVoiceBindings(line) {
   const found = [];
-  const re = /<Audio\s+(\d+)>\s*([^<·|｜、，,\n]*)/g;
+  // 同样只按 <Audio N> 边界切分，人名的中圆点（约翰·康斯坦丁）不是分隔符
+  const re = /<Audio\s+(\d+)>\s*([^<\n]*)/g;
   let match;
   while ((match = re.exec(String(line || "")))) {
-    const raw = String(match[2] || "").trim();
+    const raw = String(match[2] || "").trim().replace(/[·|｜、，,\s]+$/, "");
     if (!raw) continue;
-    const paren = raw.match(/[（(]\s*([^）)]*)\s*[）)]/);
-    const inside = paren ? paren[1].trim() : "";
-    const before = (paren ? raw.slice(0, paren.index) : raw).trim();
+    const firstParen = raw.match(/[（(]\s*[^）)]*[）)]/);
+    const before = (firstParen ? raw.slice(0, firstParen.index) : raw).trim();
+    // 先收集所有括号内容：`（V-02）（借S-02）（本段 S1）`
+    const inside = (raw.match(/[（(]\s*[^）)]*[）)]/g) || []).join(" ");
     let speaker = "";
     let name = before;
     // 旧写法把说话人放在名字前面
@@ -731,10 +738,10 @@ function parseVoiceBindings(line) {
       speaker = lead[1].toUpperCase();
       name = lead[2].trim();
     }
-    if (!speaker) {
-      const insideSpeaker = inside.match(/(?:^|[^A-Za-z0-9])(S\d+)(?![A-Za-z0-9])/i);
-      if (insideSpeaker) speaker = insideSpeaker[1].toUpperCase();
-    }
+    // 分段投喂包每段从 S1 重排，`（本段 S1）` 优先于名字前的全局 S 号
+    const local = inside.match(/本段\s*[·:：]?\s*(S\d+)/i);
+    const insideSpeaker = local || inside.match(/(?:^|[^A-Za-z0-9])(S\d+)(?![A-Za-z0-9])/i);
+    if (insideSpeaker) speaker = insideSpeaker[1].toUpperCase();
     const insideCode = inside.match(/(?:V|RA)-\d{1,2}/i);
     found.push({
       audio: Number(match[1]),
@@ -1381,9 +1388,17 @@ function parseStructuredPromptPack(text) {
     // 分段投喂的段头帧数是名义值，按契约向上贴到 H3 的 5+17n 合法帧长
     const packFrames = meta ? Number(meta[4]) : head.frames || 0;
     const frames = head.seg ? h3FramesUp(packFrames) : packFrames;
-    // 契约第 7 节：首镜写 `The shot continues without a cut:` 的段才接上一段尾帧
+    // 接续判定：段头「衔接：尾帧续接」/ 首镜 `The shot begins from <Video 1>` /
+    // `The shot continues without a cut` / summary 前缀 `video continuation` 都算接上一段尾帧
     const shot1 = String(sections.detailed_description || "").match(/^\[Shot 1\][^\n]*/m);
-    const continuityFromPrev = !!(head.seg && shot1 && /^\[Shot 1\]\s*The shot continues without a cut/i.test(shot1[0]));
+    const shot1Head = shot1 ? shot1[0] : "";
+    const linkLine = (String(block || "").match(/^[-*]?\s*衔接[：:]\s*(.+)$/m) || [])[1] || "";
+    const continuationByHead =
+      /^\[Shot 1\]\s*(?:The shot continues without a cut|The shot begins from <Video\s*\d+>|This (?:segment|shot) continues from <Video\s*\d+>)/i.test(shot1Head)
+      || /<Video\s*\d+>/.test(shot1Head) && /(?:continues?|begins? from)/i.test(shot1Head);
+    const continuationByLink = /续接/.test(linkLine) && !/不续接/.test(linkLine);
+    const continuationBySummary = /video continuation/i.test(summaryText);
+    const continuityFromPrev = !!(head.seg && (continuationByHead || continuationByLink || continuationBySummary));
 
     const missing = PROMPT_SECTIONS.filter((key) => !sections[key]);
     if (missing.length) warnings.push(`${id} 六段式缺 ${missing.join("、")}`);
