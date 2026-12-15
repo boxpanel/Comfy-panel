@@ -20,7 +20,7 @@ import {
   resolveAudioRefs,
   resolveBindingAssets,
   summarize,
-} from "./storyboard_parser.js?v=20261216b";
+} from "./storyboard_parser.js?v=20261216c";
 import {
   applyUnitParams,
   autoDetectTargets,
@@ -85,13 +85,13 @@ import {
   writePlanPromptPrefix,
   writeRuleBridgeText,
   writeH3Shot,
-} from "./storyboard_bridge.js?v=20261216b";
+} from "./storyboard_bridge.js?v=20261216c";
 
 const STORAGE_KEY = "comfy.storyboard.panel.v1";
 const SETTINGS_REV = 3;
 // 面板版本号以插件 __version__ 为准，打开面板时从 /storyboard/version 取；
 // 下面的值只是后端接口不可用时（旧后端 / zip 安装）的占位
-let PANEL_VERSION = `v0.53.81 · 接点 · ${BRIDGE_BUILD}`;
+let PANEL_VERSION = `v0.53.82 · 接点 · ${BRIDGE_BUILD}`;
 const DRAFT_STEPS = 6;
 // 原生 Ref2V 没有 H3 计划节点，草稿靠降像素档：0.25MP 约等于 640×360
 const DRAFT_MEGAPIXELS = 0.25;
@@ -5205,6 +5205,9 @@ export function createStoryboardPanel(root, app) {
       const pictures = manifestPictures(unit);
       if (!pictures) return;
       pictures.forEach((pic) => {
+        // 关键帧（kind=关键帧）由 prepareKeyframes 自动从上一段成片抽帧，不算素材库缺件；
+        // 抽帧失败会在预检 / 应用该段时单独报错，不能在这里被当成缺素材拦住
+        if (pic && pic.kind === KEYFRAME_KIND) return;
         if (entryForPicture(pic)) return;
         const file = pic.file || pic.name || pic.assetId;
         const item = counts.get(file) || { file, count: 0, units: [] };
