@@ -20,7 +20,7 @@ import {
   resolveAudioRefs,
   resolveBindingAssets,
   summarize,
-} from "./storyboard_parser.js?v=20261216c";
+} from "./storyboard_parser.js?v=20261224a";
 import {
   applyUnitParams,
   autoDetectTargets,
@@ -85,13 +85,13 @@ import {
   writePlanPromptPrefix,
   writeRuleBridgeText,
   writeH3Shot,
-} from "./storyboard_bridge.js?v=20261216c";
+} from "./storyboard_bridge.js?v=20261224a";
 
 const STORAGE_KEY = "comfy.storyboard.panel.v1";
 const SETTINGS_REV = 3;
 // 面板版本号以插件 __version__ 为准，打开面板时从 /storyboard/version 取；
 // 下面的值只是后端接口不可用时（旧后端 / zip 安装）的占位
-let PANEL_VERSION = `v0.53.82 · 接点 · ${BRIDGE_BUILD}`;
+let PANEL_VERSION = `v0.53.83 · 接点 · ${BRIDGE_BUILD}`;
 const DRAFT_STEPS = 6;
 // 原生 Ref2V 没有 H3 计划节点，草稿靠降像素档：0.25MP 约等于 640×360
 const DRAFT_MEGAPIXELS = 0.25;
@@ -5839,6 +5839,12 @@ export function createStoryboardPanel(root, app) {
     // 项目说明 / 讨论记录会整段引用单元稿与段头（86 个单元头 + 86 个 subject_definitions），
     // 正文特征不可靠，这两类先按编号定死
     if (prefix === "00" || prefix === "08") return PACK_FILE_KIND[prefix];
+    // 13 投喂稿（13b-H3投喂版 / 13-分段投喂…）按文件名先认：01 定稿正文也可能是六段式分段稿，
+    // 不能让它按段头被认成 13 抢走主源（否则整包导入会拿 01 去和 14 对照，误报「13 与 14 不是同一包」）
+    const baseName = String(name || "").replace(/\.[^.]+$/, "");
+    if (/^13(?:b)?[-_. ]/i.test(baseName) || /投喂版/.test(baseName)) return "segments";
+    // 01 是 01-分镜提示词（定稿正文），只作兜底主源（shots 排在最后），不参与 13 分段投喂的竞争
+    if (prefix === "01") return "shots";
     // 14 是出包端生成的挂图清单 JSON：按 kind 字段认，前缀作兜底
     if (prefix === "14" || /["']kind["']\s*:\s*["']attach_manifest["']/i.test(head)) return "attach";
     // 先按正文认：出包端的编号含义会变（有的包里 04 是声音对白表，不是 04 镜表），

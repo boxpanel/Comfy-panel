@@ -1171,7 +1171,7 @@ export function checkAttachAgainstDoc(doc, manifest) {
       return { ok: false, issues };
     }
     if (segUnits.length !== segKeys.length) {
-      issues.push(`段数不一致：13b ${segUnits.length} 段 / 14 ${segKeys.length} 段`);
+      issues.push(`段数不一致：分段稿 ${segUnits.length} 段 / 14 ${segKeys.length} 段`);
     }
     segUnits.forEach((unit) => {
       const key = String(Number(unit.segment));
@@ -1186,14 +1186,14 @@ export function checkAttachAgainstDoc(doc, manifest) {
       const manShots = [...new Set(declared.map(Number))].filter((no) => no > 0).sort((a, b) => a - b);
       if (docShots.join(",") !== manShots.join(",")) {
         issues.push(
-          `段 ${unit.segment} 镜头区间不一致：13b ${docShots.join("—") || "-"} / 14 ${manShots.join("—") || "-"}`
+          `段 ${unit.segment} 镜头区间不一致：分段稿 ${docShots.join("—") || "-"} / 14 ${manShots.join("—") || "-"}`
         );
       }
       const binds = Array.isArray(unit.assetBindings) ? unit.assetBindings : [];
       // 13b 的「素材绑定」行不含关键帧；14 的 pictures 末尾可能带 kind="关键帧" 的锚点图
       const refPics = pics.filter((pic) => pic.kind !== "关键帧");
       if (binds.length && binds.length !== refPics.length) {
-        issues.push(`段 ${unit.segment} 图数不一致：13b ${binds.length} / 14 ${refPics.length}`);
+        issues.push(`段 ${unit.segment} 图数不一致：分段稿 ${binds.length} / 14 ${refPics.length}`);
         return;
       }
       // 13b 的绑定行有时只写名字（没有编号），有编号的才逐位对
@@ -1204,14 +1204,14 @@ export function checkAttachAgainstDoc(doc, manifest) {
       });
       if (mismatched >= 0) {
         issues.push(
-          `段 ${unit.segment} 第 ${mismatched + 1} 张图位顺序不一致：13b ${binds[mismatched].code} / 14 ${refPics[mismatched].assetId}`
+          `段 ${unit.segment} 第 ${mismatched + 1} 张图位顺序不一致：分段稿 ${binds[mismatched].code} / 14 ${refPics[mismatched].assetId}`
         );
       }
       // 关键帧锚点：13b 段头 `- 关键帧锚点：` 行与 14 的 kind="关键帧" 项必须对得上
       const docAnchors = Array.isArray(unit.keyframeAnchors) ? unit.keyframeAnchors : [];
       const manAnchors = pics.filter((pic) => pic.kind === "关键帧");
       if (docAnchors.length !== manAnchors.length) {
-        issues.push(`段 ${unit.segment} 关键帧数量不一致：13b ${docAnchors.length} / 14 ${manAnchors.length}`);
+        issues.push(`段 ${unit.segment} 关键帧数量不一致：分段稿 ${docAnchors.length} / 14 ${manAnchors.length}`);
       } else if (docAnchors.length) {
         const badIndex = docAnchors.findIndex((anchor, index) => {
           const pic = manAnchors[index];
@@ -1229,7 +1229,7 @@ export function checkAttachAgainstDoc(doc, manifest) {
           const anchor = docAnchors[badIndex] || {};
           const pic = manAnchors[badIndex] || {};
           issues.push(
-            `段 ${unit.segment} 第 ${badIndex + 1} 个关键帧不一致：13b <Picture ${anchor.picture || "?"}> ${anchor.file || ""} frame=${anchor.frameIdx} / 14 <Picture ${pic.index || "?"}> ${pic.file || ""} frame=${pic.frameIdx}`
+            `段 ${unit.segment} 第 ${badIndex + 1} 个关键帧不一致：分段稿 <Picture ${anchor.picture || "?"}> ${anchor.file || ""} frame=${anchor.frameIdx} / 14 <Picture ${pic.index || "?"}> ${pic.file || ""} frame=${pic.frameIdx}`
           );
         }
       }
