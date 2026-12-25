@@ -13,9 +13,15 @@
 以及两个 git 更新接口（面板右上角的更新按钮用）：
   GET  /storyboard/update/status
   POST /storyboard/update/apply
+
+本地素材服务（tools/local_share，解决浏览器上传素材慢）：
+  POST /storyboard/assets/pull          服务器从用户本机服务直接拉素材进 input/
+  GET  /storyboard/local-share/package  下载本地素材服务打包（zip）
 """
 
 import asyncio
+import concurrent.futures
+import io
 import logging
 import os
 import re
@@ -35,7 +41,7 @@ from server import PromptServer
 WEB_DIRECTORY = "./web"
 
 # 版本号：与 pyproject.toml 的 [project] version 保持一致，发版时一起改
-__version__ = "0.53.83"
+__version__ = "0.53.84"
 
 PLUGIN_DIR = Path(__file__).parent
 
@@ -632,6 +638,142 @@ async def storyboard_keyframe_extract(request):
             "sourceKind": source_kind,
             "tail": extract_tail,
         }
+    )
+
+
+# ---------------- 本地素材服务：服务器直接从用户电脑拉取素材 ----------------
+#
+# 浏览器把素材 POST 到远端服务器经常要过云网关，很慢。
+# 面板点「上传素材」时先交给运行在用户本机的 local_share 服务，
+# 再由这里按面板给的临时地址，把素材流式拉进 input/（失败的文件面板会自动回退浏览器直传）。
+
+_PULL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_PULL_EXT = {
+    ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff",
+    ".mp3", ".wav", ".flac", ".m4a", ".ogg", ".opus", ".aac", ".aif", ".aiff",
+}
+_PULL_TIMEOUT = 15
+_PULL_CHUNK = 512 * 1024
+_PULL_MAX_ITEMS = 64
+
+
+def _safe_pull_name(name):
+    """只取文件名本体，且限制成素材扩展名，避免路径穿越 / 乱写文件。"""
+    base = os.path.basename(str(name or "").replace("\\", "/")).strip()
+    if not base or base.startswith("."):
+        return ""
+    if Path(base).suffix.lower() not in _PULL_EXT:
+        return ""
+    return base
+
+
+def _pull_one(url, target, expect_size=None, timeout=_PULL_TIMEOUT):
+    request = urllib.request.Request(url, headers={"User-Agent": "StoryboardPanel-LocalPull/1.0"})
+    temp = target.with_name(f".{target.name}.{uuid.uuid4().hex[:6]}.part")
+    size = 0
+    try:
+        with _PULL_OPENER.open(request, timeout=timeout) as response:
+            declared = str(response.headers.get("Content-Length") or "").strip()
+            with open(temp, "wb") as fp:
+                while True:
+                    chunk = response.read(_PULL_CHUNK)
+                    if not chunk:
+                        break
+                    fp.write(chunk)
+                    size += len(chunk)
+        if expect_size and size != expect_size:
+            raise ValueError(f"大小不一致（收到 {size}，应为 {expect_size}）")
+        if declared.isdigit() and int(declared) != size:
+            raise ValueError(f"传输不完整（收到 {size}，声明 {declared}）")
+        os.replace(temp, target)
+        return size
+    except Exception:
+        try:
+            temp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _pull_asset_item(item):
+    raw_name = str(item.get("name") or "")
+    name = _safe_pull_name(raw_name)
+    if not name:
+        return {"name": raw_name, "ok": False, "error": "文件名不合法"}
+    urls = item.get("urls") if isinstance(item.get("urls"), list) else []
+    if not urls:
+        return {"name": name, "ok": False, "error": "没有可用地址"}
+    expect_size = None
+    try:
+        if item.get("size"):
+            expect_size = int(item.get("size"))
+    except (TypeError, ValueError):
+        expect_size = None
+    target = Path(folder_paths.get_input_directory()) / name
+    # input 里已经有同名同大小的文件：直接沿用，不重复拉
+    try:
+        if expect_size and target.is_file() and target.stat().st_size == expect_size:
+            return {"name": name, "ok": True, "size": expect_size, "reused": True}
+    except OSError:
+        pass
+    errors = []
+    for url in urls:
+        url = str(url or "").strip()
+        if not url.lower().startswith(("http://", "https://")):
+            continue
+        try:
+            size = _pull_one(url, target, expect_size)
+            return {"name": name, "ok": True, "size": size, "url": url}
+        except Exception as error:  # noqa: BLE001 - 下一个地址继续尝试
+            errors.append(f"{error}")
+    return {"name": name, "ok": False, "error": "；".join(errors[:2]) or "没有可用地址"}
+
+
+def _pull_assets(items):
+    items = [item for item in items if isinstance(item, dict)][:_PULL_MAX_ITEMS]
+    if not items:
+        return []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        return list(pool.map(_pull_asset_item, items))
+
+
+@PromptServer.instance.routes.post("/storyboard/assets/pull")
+async def storyboard_assets_pull(request):
+    """面板把用户本机 local_share 的临时下载地址发来，服务器并发拉进 input/。"""
+    try:
+        data = await request.json()
+    except Exception:  # noqa: BLE001
+        data = {}
+    items = data.get("items") if isinstance(data, dict) else None
+    if not isinstance(items, list) or not items:
+        return web.json_response({"ok": False, "message": "缺少要拉取的素材列表"}, status=400)
+    results = await asyncio.to_thread(_pull_assets, items)
+    pulled = sum(1 for item in results if item.get("ok"))
+    return web.json_response({"ok": True, "results": results, "pulled": pulled, "total": len(results)})
+
+
+_LOCAL_SHARE_DIR = PLUGIN_DIR / "tools" / "local_share"
+
+
+@PromptServer.instance.routes.get("/storyboard/local-share/package")
+async def storyboard_local_share_package(request):
+    """把本地素材服务打包成 zip，浏览器下载后解压双击 bat 即可。"""
+    folder = _LOCAL_SHARE_DIR
+    if not folder.is_dir():
+        return web.json_response({"ok": False, "message": "插件里没有 tools/local_share 目录"}, status=404)
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as bundle:
+        for path in sorted(folder.rglob("*")):
+            if not path.is_file() or "__pycache__" in path.parts or path.suffix.lower() == ".pyc":
+                continue
+            bundle.write(path, f"local_share/{path.relative_to(folder).as_posix()}")
+    return web.Response(
+        body=buffer.getvalue(),
+        content_type="application/zip",
+        headers={
+            "Content-Disposition": 'attachment; filename="storyboard_local_share.zip"',
+            "Cache-Control": "no-store",
+        },
     )
 
 

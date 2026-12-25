@@ -641,6 +641,79 @@ export function resolveAudioRefs(units, nameMap) {
   return filled;
 }
 
+/** 音色绑定里说话人名字的归一化：去扩展名、_voice 后缀、素材编号、中点和空白，统一小写 */
+export function normalizeVoiceName(value) {
+  return String(value || "")
+    .toLowerCase()
+    .replace(/\.\w+$/, "")
+    .replace(/_(voice|vocal|音色|台词|对白|配音|speech)$/i, "")
+    .replace(/\s+(?:st|t-p|t|ra|r|c|s|p|g|e|a|v|x)-\d{2}[a-z]?(?:\s|$)/i, " ")
+    .replace(/(?:st|t-p|t|ra|r|c|s|p|g|e|a|v|x)-\d{2}[a-z]?$/i, "")
+    .replace(/[的·\s]/g, "");
+}
+
+/** 本镜音色绑定 → 参考音频素材文件。
+ *  新包音色绑定只写说话人名（`<Audio 1> S1 佩吉太太` / 英文段头 `John Constantine`）：
+ *  先按文件名对 `<名字>_voice.wav`；英文名用 subject_definitions + 素材绑定反查中文名；简称再用素材表全名 */
+export function matchVoiceEntry(ref, unit, audioEntries, assetNames = {}) {
+  const voices = (audioEntries || [])
+    .filter((entry) => entry && entry.audio)
+    .map((entry) => ({ entry, key: normalizeVoiceName(entry.name) }));
+  const rawName = String((ref && ref.name) || "").trim();
+  const target = normalizeVoiceName(rawName);
+  if (!voices.length || !target) return null;
+  const matchKey = (key) => {
+    if (!key) return null;
+    const exact = voices.filter((item) => item.key === key);
+    if (exact.length) return exact.length === 1 ? exact[0].entry : null;
+    if (key.length < 2) return null;
+    const byName = voices.filter((item) => {
+      const shorter = Math.min(item.key.length, key.length);
+      return shorter >= 3 && (item.key.includes(key) || key.includes(item.key));
+    });
+    if (byName.length) return byName.length === 1 ? byName[0].entry : null;
+    // 简称 → 素材表里的角色全名（唯一命中时才算）
+    const codes = Object.keys(assetNames || {}).filter(
+      (code) => !/^(V|RA)-/i.test(code) && normalizeVoiceName(assetNames[code]).includes(key)
+    );
+    if (codes.length !== 1) return null;
+    const assetKey = normalizeVoiceName(assetNames[codes[0]]);
+    const byAsset = voices.filter((item) => {
+      const shorter = Math.min(item.key.length, assetKey.length);
+      return shorter >= 3 && (item.key.includes(assetKey) || assetKey.includes(item.key));
+    });
+    return byAsset.length === 1 ? byAsset[0].entry : null;
+  };
+  // 英文段头（`<Audio 1> S1 John Constantine`）用 subject_definitions / 素材绑定反查中文名与角色全名
+  const aliases = [];
+  (unit && unit.subjects ? unit.subjects : []).forEach((subject) => {
+    if (!subject) return;
+    const keys = [subject.name, subject.enName].map(normalizeVoiceName).filter(Boolean);
+    if (!keys.includes(target)) return;
+    if (subject.name) aliases.push(subject.name);
+    if (subject.enName) aliases.push(subject.enName);
+    const bind = (unit.assetBindings || []).find((item) => item && item.picture === subject.picture);
+    if (bind) {
+      if (bind.label) aliases.push(bind.label);
+      if (bind.name) aliases.push(bind.name);
+      if (bind.code && assetNames[bind.code]) aliases.push(assetNames[bind.code]);
+    }
+  });
+  // 03 素材表里的音色全名（`V-01 = 约翰·康斯坦丁（S1）`），只按包含匹配且要求够长避免误配
+  if (target.length >= 3) {
+    Object.keys(assetNames || {}).forEach((code) => {
+      if (!/^(V|RA)-/i.test(code)) return;
+      const label = assetNames[code];
+      if (label && normalizeVoiceName(label).includes(target)) aliases.push(label);
+    });
+  }
+  for (const candidate of [rawName, ...aliases]) {
+    const hit = matchKey(normalizeVoiceName(candidate));
+    if (hit) return hit;
+  }
+  return null;
+}
+
 // ---------- 标准工作流单元提示词（六段式） ----------
 // 出包端格式：## U001 · 镜头 01—04
 //   - 场景：… ｜ 镜数：4 ｜ 名义 20s ｜ 对齐 481 帧 = 20.042s
@@ -813,9 +886,10 @@ function parseAudioRetention(section) {
   return found;
 }
 
-/** subject_definitions 里的 `<Subject N> …` 定义。兼容两种出包格式：
+/** subject_definitions 里的 `<Subject N> …` 定义。兼容几种出包格式：
  *  旧：每行一个 `<Subject N> is Wesley (卫斯理) from <Picture K>, …`
- *  新：多个 `<Subject N> is 中文名 / english desc` 挤在同一行，`<Picture N>` 单独声明不再用 from 关联 */
+ *  新：多个 `<Subject N> is 中文名 / english desc` 挤在同一行，`<Picture N>` 单独声明不再用 from 关联
+ *  13b EP2 起：`<Subject 1> is John Constantine in <Picture 1>.`（英文名 + in <Picture K>） */
 function parseSubjectDefinitions(section) {
   const found = [];
   const text = String(section || "");
@@ -830,19 +904,31 @@ function parseSubjectDefinitions(section) {
     });
   }
   if (found.length) return found;
-  const newRe = /<Subject\s+(\d+)>\s+is\s+([\s\S]*?)(?=<Subject\s+\d+>\s+is|<Picture\s+\d+>\s+is|$)/g;
-  while ((match = newRe.exec(text))) {
-    const desc = String(match[2] || "").trim().replace(/[,.]\s*$/, "");
+  // 按 `<Subject N> is` 切块，只取每个定义的第一行，避免把后面的 <Audio>/<Video> 行吞进名字
+  const chunks = text.split(/(?=<Subject\s+\d+>\s+is\b)/i);
+  chunks.forEach((chunk) => {
+    const head = chunk.match(/^<Subject\s+(\d+)>\s+is\s+([^\n]*)/i);
+    if (!head) return;
+    let desc = String(head[2] || "").trim().replace(/[,.;。]\s*$/, "");
+    const picMatch = desc.match(/\b(?:in|from)\s+<Picture\s+(\d+)>/i) || desc.match(/<Picture\s+(\d+)>/i);
+    const picture = picMatch ? Number(picMatch[1]) : 0;
+    // 去掉 `in <Picture K>` 及其后的画面描述：`John Constantine in <Picture 1>.` → `John Constantine`
+    desc = desc
+      .replace(/\s*[（(]?\s*(?:in|from)\s+<Picture\s+\d+>\s*[）)]?[\s\S]*$/i, "")
+      .replace(/\s*[（(]?\s*<Picture\s+\d+>\s*[）)]?[\s\S]*$/i, "")
+      .trim()
+      .replace(/[,.;。]\s*$/, "");
+    if (!desc) return;
     const slash = desc.indexOf("/");
-    const head = (slash > 0 ? desc.slice(0, slash) : desc).trim().replace(/[,.]\s*$/, "");
-    const enName = (slash > 0 ? desc.slice(slash + 1) : desc).trim().replace(/[,.]\s*$/, "");
+    const name = (slash > 0 ? desc.slice(0, slash) : desc).trim();
+    const enName = (slash > 0 ? desc.slice(slash + 1) : desc).trim();
     found.push({
-      subject: Number(match[1]),
+      subject: Number(head[1]),
       enName,
-      name: head || enName,
-      picture: 0,
+      name: name || enName,
+      picture,
     });
-  }
+  });
   return found;
 }
 

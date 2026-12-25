@@ -10,6 +10,7 @@ import {
   extractAssetCodes,
   extractUnitIds,
   findPictureEntry,
+  matchVoiceEntry,
   parseAnyStoryboard,
   parseAssetNames,
   parseAttachManifest,
@@ -20,7 +21,7 @@ import {
   resolveAudioRefs,
   resolveBindingAssets,
   summarize,
-} from "./storyboard_parser.js?v=20261224a";
+} from "./storyboard_parser.js?v=20261226a";
 import {
   applyUnitParams,
   autoDetectTargets,
@@ -85,13 +86,13 @@ import {
   writePlanPromptPrefix,
   writeRuleBridgeText,
   writeH3Shot,
-} from "./storyboard_bridge.js?v=20261224a";
+} from "./storyboard_bridge.js?v=20261226a";
 
 const STORAGE_KEY = "comfy.storyboard.panel.v1";
 const SETTINGS_REV = 3;
 // 面板版本号以插件 __version__ 为准，打开面板时从 /storyboard/version 取；
 // 下面的值只是后端接口不可用时（旧后端 / zip 安装）的占位
-let PANEL_VERSION = `v0.53.83 · 接点 · ${BRIDGE_BUILD}`;
+let PANEL_VERSION = `v0.53.84 · 接点 · ${BRIDGE_BUILD}`;
 const DRAFT_STEPS = 6;
 // 原生 Ref2V 没有 H3 计划节点，草稿靠降像素档：0.25MP 约等于 640×360
 const DRAFT_MEGAPIXELS = 0.25;
@@ -121,6 +122,9 @@ const DEFAULT_SETTINGS = {
   stepsFinal: null,
   mpDraft: null,
   mpFinal: null,
+  // 本地素材服务（tools/local_share）：点「上传素材」时先把素材交给本机，再由服务器直拉
+  localShareUrl: "http://127.0.0.1:53318",
+  localSharePublic: "",
   nodeIds: { positive: "", negative: "", sampler: "", latent: "", image: "" },
 };
 
@@ -276,6 +280,11 @@ const CSS = `
 .sb-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap;}
 .sb-row>*{flex:0 0 auto;}
 .sb-row .grow{flex:1 1 auto;min-width:0;}
+.sb-local-input{
+  flex:1 1 150px;min-width:120px;height:24px;border:1px solid var(--sb-line);background:var(--sb-card);
+  color:var(--sb-fg);border-radius:5px;padding:2px 6px;font-size:11px;
+}
+.sb-local-input:focus{outline:none;border-color:var(--sb-accent);}
 .sb-chk{display:inline-flex;align-items:center;gap:4px;color:var(--sb-muted);font-size:10.5px;cursor:pointer;}
 .sb-grid{display:grid;grid-template-columns:1fr;gap:7px;}
 .sb-seed{display:flex;align-items:center;gap:6px;}
@@ -583,6 +592,10 @@ function renderTierTable(params) {
 }
 
 const LIBRARY_KEY = "comfy.storyboard.library.v1";
+const LOCAL_SHARE_APP = "sb-local-share";
+const DEFAULT_LOCAL_SHARE_URL = "http://127.0.0.1:53318";
+const localShareCache = { base: "", at: 0, info: null };
+let localShareHintShown = false;
 
 /**
  * 素材库放在模块作用域：切换侧栏页签会重建面板实例，
@@ -731,7 +744,7 @@ export function createStoryboardPanel(root, app) {
       <div class="sb-box-body">
         <ol>
           <li><b>导入分镜</b>：点右上角「导入分镜」选 .md / .zip / 多个文件，或点「文件夹」选整个提示词包目录，也可以把文件 / 文件夹直接拖进来；豆包提示词包优先选 <b>09-分镜表.json</b>，也可以一次多选 09 / 07 / 05（连同 03 素材表、04 声音与对白表），镜数不一致时以 09 为准。新版包请把 <b>14-挂图清单.json</b> 一起选上：面板按清单的数组顺序逐位挂图，缺一张会直接报「第 N 张缺图」并禁止排队。</li>
-          <li><b>导入素材库</b>：点「素材库」选母库文件夹；文件名里带 S-01 / R-01 / S02-U01 的会自动对上。</li>
+          <li><b>导入素材库</b>：点「素材库」选母库文件夹；文件名里带 S-01 / R-01 / S02-U01 的会自动对上。新版交付包直接选 <b>.zip</b> 整包导入即可：包里的 <b>素材图/</b> 和 <b>素材音频/</b> 会自动进素材库（预演、坐标卡不会收）。若服务器上传慢，可在素材库点「下载本地服务」启动本机下载服务，点「上传素材」时由服务器直接从本机拉取。</li>
           <li><b>打开工作流</b>：在 ComfyUI 里打开你要用的图生视频工作流（面板顶部变绿就说明认到了）。</li>
           <li><b>按顺序做</b>：点下面的「应用下一镜」，素材会自动上传并填好，再回 ComfyUI 点「运行」；出完 4 条再回来点下一镜。</li>
         </ol>
@@ -1193,7 +1206,7 @@ export function createStoryboardPanel(root, app) {
           : ""
       }
       <div class="sb-hint">参考图规则保存在画布的「参考图规则桥」节点里；点「运行」时才临时拼进提示词，工作流里的 Plan 前缀不写规则。应用镜头时仍会按人物／服装／道具／场景补上 <Picture N> 的用途说明。</div>
-      <div class="sb-hint">素材文件夹里只有图片算素材；与图片同名的 .txt 当作该素材的提示词，会写进镜头里的「参考提示词」，不占参考位。音频文件（mp3/wav/flac/m4a/ogg）不算图片素材，会按文件名里的编号接到 Ref2V 的参考音频位（ref_audios）。</div>
+      <div class="sb-hint">素材文件夹里只有图片算素材；与图片同名的 .txt 当作该素材的提示词，会写进镜头里的「参考提示词」，不占参考位。音频文件（mp3/wav/flac/m4a/ogg）不算图片素材，会按文件名里的编号或音色绑定的人名（含英文名）接到 Ref2V 的参考音频位（ref_audios）。</div>
       ${
         audioInLibrary.length
           ? `<div class="sb-hint">参考音频 ${audioInLibrary.length} 个：${escapeHtml(
@@ -1245,6 +1258,19 @@ export function createStoryboardPanel(root, app) {
         <button class="sb-btn" data-act="clear-library">清空素材库</button>
         <span class="sb-hint grow">「清空参考位」会关掉当前工作流里所有参考图/首尾帧加载窗口；「清空素材库」还会移除面板创建的参考图节点。</span>
       </div>
+      <div class="sb-row" style="margin-top:6px">
+        <span class="sb-hint grow" data-el="local-share-text">本地素材服务：检测中…</span>
+        <button class="sb-btn" data-act="local-share-check" title="重新检测运行在本机的本地素材服务">检测</button>
+        <button class="sb-btn" data-act="local-share-download" title="下载本地素材服务 zip：解压后右键启动 bat（管理员）">下载本地服务</button>
+      </div>
+      <div class="sb-row" style="margin-top:4px">
+        <input class="sb-local-input" type="text" data-el="local-share-url" value="${escapeHtml(
+          settings().localShareUrl || ""
+        )}" placeholder="http://127.0.0.1:53318" title="本地素材服务地址（面板在本机回环上访问它）；端口被占用时可改成实际端口" spellcheck="false">
+        <input class="sb-local-input" type="text" data-el="local-share-public" value="${escapeHtml(
+          settings().localSharePublic || ""
+        )}" placeholder="外网地址（可选，如内网穿透 https://xxx）" title="服务器访问本机的外部地址：内网穿透 / 手动端口转发；留空则用服务自动上报的公网 / 内网地址" spellcheck="false">
+      </div>
       ${
         libraryFiles().length
           ? `<div class="sb-upload" data-el="upload-progress" hidden>
@@ -1265,6 +1291,10 @@ export function createStoryboardPanel(root, app) {
       }
     `;
     setLibraryStatus();
+    setLocalShareStatus(localShareCache.info);
+    probeLocalShare()
+      .then((info) => setLocalShareStatus(info))
+      .catch(() => {});
   }
 
   function libraryFiles() {
@@ -1309,43 +1339,14 @@ export function createStoryboardPanel(root, app) {
     for (const code of codes) {
       library.filter((entry) => entry.audio && entryHasCode(entry, code)).forEach((entry) => push(entry, code));
     }
-    // 新包音色绑定只写说话人名（`<Audio 1> S1 佩吉太太`）：按名字找 `<名字>_voice.wav`。
-    // 名字常是简称（约翰 / 父亲灵体）：先按文件名对，对不上再用素材中文名找到角色全名再对
-    const normAudio = (value) =>
-      String(value || "")
-        .replace(/\.\w+$/, "")
-        .replace(/_(voice|vocal|音色|台词|对白|配音|speech)$/i, "")
-        .replace(/[的·\s]/g, "");
-    const voiceEntries = library
-      .filter((entry) => entry.audio)
-      .map((entry) => ({ entry, key: normAudio(entry.name) }));
-    const pickVoice = (name) => {
-      const key = normAudio(name);
-      if (!key) return null;
-      const exact = voiceEntries.filter((item) => item.key === key);
-      if (exact.length) return exact.length === 1 ? exact[0].entry : null;
-      if (key.length < 2) return null;
-      const byName = voiceEntries.filter((item) => {
-        const shorter = Math.min(item.key.length, key.length);
-        return shorter >= 3 && (item.key.includes(key) || key.includes(item.key));
-      });
-      if (byName.length) return byName.length === 1 ? byName[0].entry : null;
-      // 简称 → 素材表里的角色全名（唯一命中时才算）
-      const codes = Object.keys((state.doc && state.doc.assetNames) || {}).filter((code) =>
-        normAudio(assetName(code)).includes(key)
-      );
-      if (codes.length !== 1) return null;
-      const assetKey = normAudio(assetName(codes[0]));
-      const byAsset = voiceEntries.filter((item) => {
-        const shorter = Math.min(item.key.length, assetKey.length);
-        return shorter >= 3 && (item.key.includes(assetKey) || assetKey.includes(item.key));
-      });
-      return byAsset.length === 1 ? byAsset[0].entry : null;
-    };
+    // 新包音色绑定只写说话人名（中文名 / 英文段头）：按名字找 `<名字>_voice.wav`，
+    // 英文名经 subject_definitions + 素材绑定反查中文名（匹配逻辑在 parser 里，可单测）
+    const audioEntries = library.filter((entry) => entry.audio);
+    const voiceAssetNames = (state.doc && state.doc.assetNames) || {};
     (unit.audioRefs || []).forEach((ref) => {
       const name = String((ref && ref.name) || "").trim();
       if (!name) return;
-      const hit = pickVoice(name);
+      const hit = matchVoiceEntry(ref, unit, audioEntries, voiceAssetNames);
       if (hit && !seen.has(hit.path)) push(hit, ref.code || "");
     });
     // 最后才按镜号命中
@@ -1356,16 +1357,23 @@ export function createStoryboardPanel(root, app) {
     return picks;
   }
 
-  async function importAssetFolder(fileList) {
-    const files = Array.from(fileList || []).filter((file) => file && file.name && !file.name.startsWith("."));
+  async function importAssetFolder(fileList, options = {}) {
+    const pathOfFile = (file) => file.webkitRelativePath || file._sbPath || file.name;
+    const all = Array.from(fileList || []).filter((file) => file && file.name && !file.name.startsWith("."));
+    if (!all.length) return;
+    // 整包里的 预演 / 坐标卡 是过程稿，选到包根目录时不能当素材收进素材库；
+    // 包里有 素材图 / 素材音频 时只收这两个目录
+    const packDirsRe = /(^|\/)(素材图|素材音频)\//;
+    const nonPreview = all.filter((file) => !PACK_MEDIA_SKIP_RE.test(pathOfFile(file)));
+    const hasPackDirs = nonPreview.some((file) => packDirsRe.test(pathOfFile(file)));
+    const files = hasPackDirs ? nonPreview.filter((file) => packDirsRe.test(pathOfFile(file))) : nonPreview;
     if (!files.length) return;
-    fileHandles.clear();
     // 只有图片算素材；同名 .txt 是素材的提示词，不占素材位；音频是参考音色
     const imageFiles = files.filter((file) => /\.(png|jpe?g|webp|bmp|tiff?)$/i.test(file.name));
     const noteFiles = files.filter((file) => /\.txt$/i.test(file.name));
     const audioFiles = files.filter((file) => /\.(mp3|wav|flac|m4a|ogg|opus|aac|aiff?)$/i.test(file.name));
     const entries = imageFiles.map((file) => {
-      const path = file.webkitRelativePath || file.name;
+      const path = pathOfFile(file);
       fileHandles.set(path, file);
       const frame = parseFrameName(file.name);
       return {
@@ -1382,7 +1390,7 @@ export function createStoryboardPanel(root, app) {
     });
     // 音频素材：文件名里的编号/镜号会用来对到镜头，作为参考音色（ref_audios）
     const audioEntries = audioFiles.map((file) => {
-      const path = file.webkitRelativePath || file.name;
+      const path = pathOfFile(file);
       fileHandles.set(path, file);
       const stem = file.name.replace(/\.\w+$/, "");
       return {
@@ -1399,6 +1407,10 @@ export function createStoryboardPanel(root, app) {
         uploadedFrameName: "",
       };
     });
+    // 素材图 / 素材音频 分两次选（或先选了旧的）时不能互相覆盖：只替换本次选中了的类型
+    const previous = libraryFiles();
+    const keptImages = entries.length ? [] : previous.filter((entry) => entry.image);
+    const keptAudio = audioEntries.length ? [] : previous.filter((entry) => entry.audio);
     // 读取素材提示词：按同名文件或文件名里的编号挂到对应素材上
     let noteCount = 0;
     for (const noteFile of noteFiles) {
@@ -1421,37 +1433,49 @@ export function createStoryboardPanel(root, app) {
       });
       noteCount += 1;
     }
-    libraryStore.files = [...entries, ...audioEntries];
+    const nextFiles = [...keptImages, ...entries, ...keptAudio, ...audioEntries];
+    const keepPaths = new Set(nextFiles.map((entry) => entry.path));
+    [...fileHandles.keys()].forEach((key) => {
+      if (!keepPaths.has(key)) fileHandles.delete(key);
+    });
+    libraryStore.files = nextFiles;
     libraryStore.importedAt = Date.now();
     if (librarySync && librarySync.running) librarySync.cancelled = true;
     librarySync = null;
     saveLibraryStore();
     // 换了素材文件夹：丢掉指向旧文件的首帧选择
+    const libraryImageNames = nextFiles.filter((entry) => entry.image).map((entry) => entry.name.replace(/\.\w+$/, ""));
     Object.keys(state.images || {}).forEach((unitId) => {
       const base = String(state.images[unitId] || "")
         .split("/")
         .pop()
         .replace(/\.\w+$/, "")
         .replace(/_cut$/i, "");
-      const keep = entries.some((entry) => entry.name.replace(/\.\w+$/, "") === base);
-      if (!keep) delete state.images[unitId];
+      if (!libraryImageNames.includes(base)) delete state.images[unitId];
     });
     persist();
     renderAll();
-    // 选完文件夹就直接整批传进 ComfyUI input，后面应用镜头只写文件名
+    // 选完文件夹 / 导入压缩包就直接整批传进 ComfyUI input，后面应用镜头只写文件名
     syncLibraryToComfy().catch(() => {});
-    const matched = entries.filter((entry) => entry.codes.length || entry.units.length).length;
-    const frameCount = entries.filter((entry) => entry.frame).length;
+    const nextImages = nextFiles.filter((entry) => entry.image);
+    const nextAudios = nextFiles.filter((entry) => entry.audio);
+    const matched = nextImages.filter((entry) => entry.codes.length || entry.units.length).length;
+    const frameCount = nextImages.filter((entry) => entry.frame).length;
     const frameText = frameCount ? `，首尾帧 ${frameCount} 个` : "";
     const noteText = noteCount ? `，素材提示词 ${noteCount} 个` : "";
-    const audioText = audioEntries.length ? `，参考音频 ${audioEntries.length} 个` : "";
+    const audioText = nextAudios.length ? `，参考音频 ${nextAudios.length} 个` : "";
+    const fromZip = !!options.fromPack;
+    const head = fromZip ? "已从压缩包导入素材" : "素材库";
+    if (fromZip) {
+      logLine(`已从压缩包导入素材：${nextImages.length} 张图片、${nextAudios.length} 个音频，${matched} 张能对上编号`, "ok");
+    }
     // 画布上已经有参考节点时，自动用新素材重建，避免继续显示旧图
     if (state.doc && state.doc.units.length && findTaggedPictureNodes(app).length) {
-      toast(`素材库：${entries.length} 张图片${audioText}${noteText}${frameText}，${matched} 个能对上编号；正在用新素材重建参考图…`, "ok");
+      toast(`${head}：${nextImages.length} 张图片${audioText}${noteText}${frameText}，${matched} 个能对上编号；正在用新素材重建参考图…`, "ok");
       wireReferences().catch(() => {});
       return;
     }
-    toast(`素材库：${entries.length} 张图片${audioText}${noteText}${frameText}，${matched} 个能对上编号`, "ok");
+    toast(`${head}：${nextImages.length} 张图片${audioText}${noteText}${frameText}，${matched} 个能对上编号`, "ok");
   }
 
   /** 总清单里的勾选状态：没有记录 = 勾选；只有明确取消过才是 false */
@@ -2977,17 +3001,43 @@ export function createStoryboardPanel(root, app) {
       return `第 ${item.index + 1} 位加载窗口没停用`;
     });
     // 清单给了 sha1 的图才去服务器上算（同名文件缓存一次）；抠图后的 _cut.png 内容必然不同，不比
+    let sha1Warned = 0;
     for (let index = 0; index < picks.length; index += 1) {
       const pick = picks[index];
       if (!pick.sha1) continue;
       const name = pick.entry.uploadedName || pick.entry.name;
       if (/_cut\.png$/i.test(name)) continue;
       const actual = await serverFileSha1(name);
-      if (actual && actual.toLowerCase() !== String(pick.sha1).toLowerCase()) {
-        problems.push(`第 ${index + 1} 位 sha1 不一致：服务器上的 ${name} 与清单不是同一张`);
+      if (!actual || actual.toLowerCase() === String(pick.sha1).toLowerCase()) continue;
+      // 14 清单的 sha1 是对出包端 plates/ 源图算的；新交付包把最终素材图放进 素材图/，
+      // 两者可能不是同一张（如 EP2 的 E-11）。以素材库文件为准：只有服务器文件和本地素材对不上才拦
+      const local = await localFileSha1(pick.entry);
+      if (local && local.toLowerCase() !== actual.toLowerCase()) {
+        problems.push(`第 ${index + 1} 位 sha1 不一致：服务器上的 ${name} 与本地素材不是同一张`);
+      } else if (sha1Warned < 3) {
+        sha1Warned += 1;
+        logLine(
+          `提示：${name} 与 14 清单 sha1 不一致（清单按出包端 plates/ 计算，交付包 素材图/ 是最终版），已按素材库文件挂图`,
+          "warn"
+        );
       }
     }
     return problems;
+  }
+
+  /** 素材库当前文件（本次会话选进来的 File）的 SHA-1；拿不到返回空串 */
+  async function localFileSha1(entry) {
+    const file = entry ? fileHandles.get(entry.path) : null;
+    if (!file) return "";
+    if (!(typeof crypto !== "undefined" && crypto.subtle && typeof crypto.subtle.digest === "function")) return "";
+    try {
+      const digest = await crypto.subtle.digest("SHA-1", await file.arrayBuffer());
+      return Array.from(new Uint8Array(digest))
+        .map((byte) => byte.toString(16).padStart(2, "0"))
+        .join("");
+    } catch (error) {
+      return "";
+    }
   }
 
   /** 一行回执：Picture 1 ← S-01 S-01_sheet_v01.png */
@@ -3983,12 +4033,22 @@ export function createStoryboardPanel(root, app) {
     }
   }
 
+  function librarySyncStage(job) {
+    if (!job || !job.running) return "";
+    if (job.phase === "push") return ` · 交给本地素材服务 ${job.phaseDone || 0}/${job.phaseTotal || 0}`;
+    if (job.phase === "pull") return ` · 服务器直拉 ${job.phaseDone || 0}/${job.phaseTotal || 0}`;
+    return "";
+  }
+
   function libraryStatusText() {
     const entries = libraryFiles().filter((entry) => entry.image || entry.audio);
     if (librarySync) {
       const { total, done, uploaded, failed, running } = librarySync;
-      if (running) return `正在上传素材到 ComfyUI：${done}/${total}${failed ? `，失败 ${failed}` : ""}…`;
-      return `素材上传完成：${uploaded}/${total} 个已进 ComfyUI input${failed ? `，${failed} 个失败` : ""}`;
+      if (running) {
+        return `正在上传素材到 ComfyUI：${done}/${total}${librarySyncStage(librarySync)}${failed ? `，失败 ${failed}` : ""}…`;
+      }
+      const pulled = librarySync.pulled ? `，服务器直拉 ${librarySync.pulled} 个` : "";
+      return `素材上传完成：${uploaded}/${total} 个已进 ComfyUI input${pulled}${failed ? `，${failed} 个失败` : ""}`;
     }
     if (!entries.length) return "";
     const uploaded = entries.filter((entry) => entry.uploadedName).length;
@@ -4020,10 +4080,150 @@ export function createStoryboardPanel(root, app) {
       const failed = librarySync && librarySync.failed ? librarySync.failed : 0;
       const running = librarySync && librarySync.running;
       // 服务器上传慢，成功数可能长时间是 0，所以把已处理数一起显示，让用户看到进度在动
-      text.textContent = `已上传 ${uploaded} / ${total} 个${running ? ` · 处理中 ${done}/${total}` : ""}${failed ? ` · 失败 ${failed}` : ""}`;
+      text.textContent = `已上传 ${uploaded} / ${total} 个${running ? ` · 处理中 ${done}/${total}${librarySyncStage(librarySync)}` : ""}${failed ? ` · 失败 ${failed}` : ""}`;
     }
     const fill = wrap.querySelector('[data-el="upload-fill"]');
     if (fill) fill.style.width = `${percent}%`;
+  }
+
+  // ---------- 本地素材服务（tools/local_share）：点「上传素材」让服务器直接从本机拉 ----------
+
+  function localShareBase() {
+    const value = String(settings().localShareUrl || "").trim() || DEFAULT_LOCAL_SHARE_URL;
+    return value.replace(/\/+$/, "");
+  }
+
+  function setLocalShareStatus(info, note = "") {
+    const node = root.querySelector('[data-el="local-share-text"]');
+    if (!node) return;
+    if (info) {
+      const parts = [];
+      const manual = String(settings().localSharePublic || "").trim().replace(/\/+$/, "");
+      if (manual) parts.push(`外网 ${manual}`);
+      if (info.public) parts.push(`外网 ${info.public}`);
+      if (Array.isArray(info.lan) && info.lan.length) parts.push(`内网 ${info.lan[0]}`);
+      node.textContent = `本地素材服务：已连接（${parts.join(" / ") || localShareBase()}）→ 上传时由服务器直接拉取${note ? `；${note}` : ""}`;
+      return;
+    }
+    node.textContent = "本地素材服务：未运行（仍可浏览器直传，较慢）。首次使用点「下载本地服务」解压后双击 启动本地素材服务.bat";
+  }
+
+  async function probeLocalShare(force = false) {
+    const base = localShareBase();
+    const now = Date.now();
+    if (!force && localShareCache.base === base && now - localShareCache.at < 5000) {
+      return localShareCache.info;
+    }
+    let info = null;
+    try {
+      const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), 1500) : null;
+      const response = await fetch(`${base}/api/health`, {
+        method: "GET",
+        cache: "no-store",
+        signal: controller ? controller.signal : undefined,
+      });
+      if (timer) clearTimeout(timer);
+      if (response.ok) {
+        const data = await response.json();
+        if (data && data.ok && data.app === LOCAL_SHARE_APP) info = data;
+      }
+    } catch (error) {
+      info = null;
+    }
+    localShareCache.base = base;
+    localShareCache.at = now;
+    localShareCache.info = info;
+    return info;
+  }
+
+  /** ComfyUI 页面是不是就在本机 / 局域网里（是的话服务器拉素材优先走内网地址） */
+  function pageIsPrivateHost() {
+    const host = String((typeof location !== "undefined" && location.hostname) || "").toLowerCase();
+    return (
+      host === "localhost" ||
+      host === "127.0.0.1" ||
+      /^10\./.test(host) ||
+      /^192\.168\./.test(host) ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+    );
+  }
+
+  /** 候选下载地址：手动外网地址 > 公网 > 内网；ComfyUI 页面本身在局域网里时优先内网 */
+  function localShareBases(info) {
+    const bases = [];
+    const push = (value) => {
+      const base = String(value || "").trim().replace(/\/+$/, "");
+      if (base && !bases.includes(base)) bases.push(base);
+    };
+    push(settings().localSharePublic);
+    const lan = (info && Array.isArray(info.lan) ? info.lan : [])
+      .map((item) => String(item || "").trim().replace(/\/+$/, ""))
+      .filter(Boolean);
+    if (pageIsPrivateHost()) {
+      lan.forEach(push);
+      push(info && info.public);
+    } else {
+      push(info && info.public);
+      lan.forEach(push);
+    }
+    return bases;
+  }
+
+  /** 把浏览器里的素材交给本地素材服务（127.0.0.1 本地回环），返回 token 等 */
+  async function shareFileToLocal(entry, base) {
+    const file = fileHandles.get(entry.path);
+    if (!file) throw new Error("本次会话没有这个文件");
+    const query = new URLSearchParams({ name: entry.name });
+    const response = await fetch(`${base}/api/put?${query.toString()}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: file,
+    });
+    const data = await response.json().catch(() => null);
+    if (!response.ok || !data || !data.ok || !data.token) {
+      throw new Error((data && data.message) || `本地素材服务返回 ${response.status}`);
+    }
+    return data;
+  }
+
+  /** 请服务器从本机临时地址拉素材（分批提交，单批 3 个；失败的文件由调用方回退浏览器直传） */
+  async function pullAssetsViaServer(items, onProgress) {
+    const settled = [];
+    const chunk = 3;
+    for (let i = 0; i < items.length; i += chunk) {
+      const batch = items.slice(i, i + chunk);
+      let results = [];
+      try {
+        const response = await api.fetchApi("/storyboard/assets/pull", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            items: batch.map((item) => ({ name: item.name, urls: item.urls, size: item.size })),
+          }),
+        });
+        const data = await response.json().catch(() => null);
+        if (response.ok && data && Array.isArray(data.results)) results = data.results;
+      } catch (error) {
+        results = [];
+      }
+      batch.forEach((item, index) => settled.push({ item, result: results[index] || null }));
+      if (onProgress) onProgress(Math.min(items.length, i + chunk));
+    }
+    return settled;
+  }
+
+  async function downloadLocalSharePackage() {
+    try {
+      const response = await api.fetchApi("/storyboard/local-share/package", { cache: "no-store" });
+      if (!response.ok) throw new Error(`服务器返回 ${response.status}`);
+      const url = URL.createObjectURL(await response.blob());
+      triggerDownload(url, "分镜面板_本地素材服务.zip");
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+      toast("已下载本地素材服务：解压后右键「启动本地素材服务.bat」以管理员身份运行", "ok");
+    } catch (error) {
+      toast(`下载本地素材服务失败：${error && error.message ? error.message : error}`, "err");
+    }
   }
 
   /** 选完素材文件夹就整批传进 ComfyUI 的 input 目录：之后刷新页面也能直接用 */
@@ -4044,6 +4244,11 @@ export function createStoryboardPanel(root, app) {
       uploaded: entries.length - pending.length,
       failed: 0,
       reasons: [],
+      pulled: 0,
+      direct: 0,
+      phase: "",
+      phaseDone: 0,
+      phaseTotal: 0,
       running: true,
       cancelled: false,
     };
@@ -4067,42 +4272,141 @@ export function createStoryboardPanel(root, app) {
       toast("素材文件不在本次会话：请重新点「素材库」选文件夹后再上传（已传过的不会重传）", "err");
       return;
     }
-    let cursor = 0;
-    const worker = async () => {
-      while (cursor < pending.length) {
-        const entry = pending[cursor];
-        cursor += 1;
-        if (job.cancelled) return;
-        if (!fileHandles.has(entry.path)) {
-          entry.uploadError = "本次会话没有这个文件（刷新/切页后要重新点「素材库」选文件夹）";
-          job.failed += 1;
-          job.reasons.push({ name: entry.name, reason: entry.uploadError });
-        } else {
-          const name = await uploadAsset(entry, false);
-          if (name) {
-            job.uploaded += 1;
-          } else {
-            job.failed += 1;
-            job.reasons.push({ name: entry.name, reason: entry.uploadError || "未知原因" });
+    try {
+      // 路线一：本地素材服务在运行 → 浏览器先把素材交给本机（回环，快），
+      // 再让 ComfyUI 服务器从本机地址直接拉进 input（不经云网关，避免慢慢传）
+      let directEntries = [];
+      const info = await probeLocalShare(true);
+      setLocalShareStatus(info);
+      if (info) {
+        const base = localShareBase();
+        const bases = localShareBases(info);
+        // 抠图是浏览器里用 canvas 现算的，这类图仍然走浏览器直传
+        const shareable = pending.filter(
+          (entry) => fileHandles.has(entry.path) && !(entry.image && settings().cutout)
+        );
+        directEntries = pending.filter((entry) => !shareable.includes(entry));
+        const items = [];
+        const localErrors = [];
+        job.phase = "push";
+        job.phaseDone = 0;
+        job.phaseTotal = shareable.length;
+        libraryListener();
+        for (let index = 0; index < shareable.length; index += 1) {
+          if (job.cancelled) throw new Error("已停止");
+          const entry = shareable[index];
+          try {
+            const shared = await shareFileToLocal(entry, base);
+            const tokenPath = `/dl/${encodeURIComponent(shared.token)}`;
+            const handle = fileHandles.get(entry.path);
+            const urls = bases.map((item) => `${item}${tokenPath}`);
+            // 本地服务可能在这次上传前才完成 UPnP 映射：它返回的地址比探测时的更新，补进候选地址
+            const extraUrls = (Array.isArray(shared.urls) ? shared.urls : [])
+              .map((url) => String(url || "").trim())
+              .filter((url) => url && !urls.includes(url));
+            if (pageIsPrivateHost()) urls.push(...extraUrls);
+            else urls.unshift(...extraUrls);
+            items.push({
+              entry,
+              name: shared.name || entry.name,
+              size: shared.size || (handle ? handle.size : null),
+              urls,
+            });
+          } catch (error) {
+            localErrors.push(`${entry.name}（${error.message}）`);
+            directEntries.push(entry);
+          }
+          job.phaseDone = index + 1;
+          libraryListener();
+        }
+        if (items.length) {
+          job.phase = "pull";
+          job.phaseDone = 0;
+          job.phaseTotal = items.length;
+          libraryListener();
+          const settled = await pullAssetsViaServer(items, (done) => {
+            job.phaseDone = done;
+            libraryListener();
+          });
+          for (const { item, result } of settled) {
+            if (result && result.ok) {
+              const name = result.name || item.name;
+              item.entry.uploadedName = name;
+              item.entry.uploadError = "";
+              verifiedInput.add(name);
+              sha1Cache.delete(name);
+              job.uploaded += 1;
+              job.pulled += 1;
+              job.done += 1;
+              saveLibraryStore();
+              libraryListener();
+            } else {
+              const reason = (result && result.error) || "服务器拉取失败";
+              localErrors.push(`${item.entry.name}（${reason}）`);
+              directEntries.push(item.entry);
+            }
           }
         }
-        job.done += 1;
-        // 服务器上传慢时进度条要一点点走，所以每个文件完成都刷新一次
-        saveLibraryStore();
-        libraryListener();
+        if (localErrors.length) {
+          logLine(
+            `本地素材服务直拉未成功 ${localErrors.length} 个，已转为浏览器直传：${localErrors
+              .slice(0, 3)
+              .join("；")}${localErrors.length > 3 ? "…" : ""}`,
+            "warn"
+          );
+        }
+      } else {
+        directEntries = pending.slice();
+        if (!localShareHintShown) {
+          localShareHintShown = true;
+          logLine(
+            "未检测到本地素材服务（默认 127.0.0.1:53318）：本次走浏览器直传，较慢。素材库点「下载本地服务」可开启服务器直拉",
+            "info"
+          );
+        }
       }
-    };
-    try {
+      job.phase = "";
+      job.phaseDone = 0;
+      job.phaseTotal = 0;
+      // 路线二 / 兜底：浏览器直接 POST 到 ComfyUI（原有路径）
+      let cursor = 0;
+      const worker = async () => {
+        while (cursor < directEntries.length) {
+          const entry = directEntries[cursor];
+          cursor += 1;
+          if (job.cancelled) return;
+          if (!fileHandles.has(entry.path)) {
+            entry.uploadError = "本次会话没有这个文件（刷新/切页后要重新点「素材库」选文件夹）";
+            job.failed += 1;
+            job.reasons.push({ name: entry.name, reason: entry.uploadError });
+          } else {
+            const name = await uploadAsset(entry, false);
+            if (name) {
+              job.uploaded += 1;
+              job.direct += 1;
+            } else {
+              job.failed += 1;
+              job.reasons.push({ name: entry.name, reason: entry.uploadError || "未知原因" });
+            }
+          }
+          job.done += 1;
+          // 服务器上传慢时进度条要一点点走，所以每个文件完成都刷新一次
+          saveLibraryStore();
+          libraryListener();
+        }
+      };
       await Promise.all([worker(), worker(), worker(), worker()]);
     } finally {
+      job.phase = "";
       job.running = false;
       saveLibraryStore();
       libraryListener();
       renderAssets();
-      const { uploaded, failed, total } = job;
+      const { uploaded, failed, total, pulled, direct } = job;
       if (!job.cancelled) {
         if (failed) {
           const reasons = [...new Set(job.reasons.map((item) => item.reason))];
+          const via = pulled ? `（服务器直拉 ${pulled} 个）` : "";
           logLine(
             `上传失败 ${failed} 个：${job.reasons
               .slice(0, 5)
@@ -4110,7 +4414,12 @@ export function createStoryboardPanel(root, app) {
               .join("；")}${failed > 5 ? "…" : ""}`,
             "err"
           );
-          toast(`素材已上传 ${uploaded}/${total} 个，${failed} 个失败：${reasons[0]}`, "err");
+          toast(`素材已上传 ${uploaded}/${total} 个${via}，${failed} 个失败：${reasons[0]}`, "err");
+        } else if (pulled) {
+          toast(
+            `素材已上传 ${uploaded}/${total} 个到 ComfyUI input（服务器直拉 ${pulled} 个${direct ? `，浏览器直传 ${direct} 个` : ""}）`,
+            "ok"
+          );
         } else {
           toast(`素材已上传 ${uploaded}/${total} 个到 ComfyUI input`, "ok");
         }
@@ -5753,7 +6062,30 @@ export function createStoryboardPanel(root, app) {
     return new Uint8Array(await new Response(stream).arrayBuffer());
   }
 
-  /** 只取包里的文本镜表，图片等直接跳过；返回和 File 一样能 .text() 的条目 */
+  const ZIP_TEXT_RE = /\.(md|markdown|txt|csv|json)$/i;
+  const ZIP_MEDIA_RE = /\.(png|jpe?g|webp|bmp|tiff?|mp3|wav|flac|m4a|ogg|opus|aac|aiff?)$/i;
+  // 交付包里的 素材图/ 和 素材音频/ 才是要进素材库的图 / 音色；预演、坐标卡是过程稿，不进素材库
+  const PACK_MEDIA_SKIP_RE = /(^|\/)(预演|坐标卡|__MACOSX)(\/|$)/;
+  const ZIP_MEDIA_MIME = {
+    png: "image/png",
+    jpg: "image/jpeg",
+    jpeg: "image/jpeg",
+    webp: "image/webp",
+    bmp: "image/bmp",
+    tif: "image/tiff",
+    tiff: "image/tiff",
+    wav: "audio/wav",
+    mp3: "audio/mpeg",
+    flac: "audio/flac",
+    m4a: "audio/mp4",
+    ogg: "audio/ogg",
+    opus: "audio/ogg",
+    aac: "audio/aac",
+    aif: "audio/aiff",
+    aiff: "audio/aiff",
+  };
+
+  /** 解压缩包：文本镜表（和 File 一样能 .text()）+ 素材文件（图片 / 音频，可直接进素材库） */
   async function unzipPack(file) {
     const buf = new Uint8Array(await file.arrayBuffer());
     const view = new DataView(buf.buffer);
@@ -5767,7 +6099,8 @@ export function createStoryboardPanel(root, app) {
     if (eocd < 0) throw new Error("不是有效的 zip 文件");
     const count = view.getUint16(eocd + 10, true);
     let ptr = view.getUint32(eocd + 16, true);
-    const out = [];
+    const texts = [];
+    const media = [];
     for (let index = 0; index < count; index += 1) {
       if (ptr + 46 > buf.length || view.getUint32(ptr, true) !== 0x02014b50) break;
       const flags = view.getUint16(ptr + 8, true);
@@ -5779,9 +6112,11 @@ export function createStoryboardPanel(root, app) {
       const localOff = view.getUint32(ptr + 42, true);
       const name = decodeZipName(buf.subarray(ptr + 46, ptr + 46 + nameLen), !!(flags & 0x800)).replace(/\\/g, "/");
       ptr += 46 + nameLen + extraLen + commentLen;
-      // 目录、macOS 附属文件、非文本都跳过
+      // 目录、macOS 附属文件、非文本非素材都跳过
       if (/\/$/.test(name) || /(^|\/)__MACOSX\//.test(name) || /(^|\/)\._/.test(name)) continue;
-      if (!/\.(md|markdown|txt|csv|json)$/i.test(name)) continue;
+      const isText = ZIP_TEXT_RE.test(name);
+      const isMedia = !isText && ZIP_MEDIA_RE.test(name) && !PACK_MEDIA_SKIP_RE.test(name);
+      if (!isText && !isMedia) continue;
       if (view.getUint32(localOff, true) !== 0x04034b50) continue;
       const localNameLen = view.getUint16(localOff + 26, true);
       const localExtraLen = view.getUint16(localOff + 28, true);
@@ -5793,15 +6128,37 @@ export function createStoryboardPanel(root, app) {
       } else if (method !== 0) {
         continue;
       }
+      const baseName = name.split("/").pop();
+      if (isMedia) {
+        // 图片：只收带素材编号 / 首尾帧镜号 / 关键帧命名的；六格网格模板等过程图不进素材库
+        if (/\.(png|jpe?g|webp|bmp|tiff?)$/i.test(baseName)) {
+          const useful =
+            extractAssetCodes(baseName).length > 0 ||
+            /^KF[-_]/i.test(baseName) ||
+            !!parseFrameName(baseName);
+          if (!useful) continue;
+        }
+        const ext = (baseName.match(/\.([^.]+)$/) || [])[1] || "";
+        const type = ZIP_MEDIA_MIME[String(ext).toLowerCase()] || "";
+        const outFile = new File([raw], baseName, type ? { type } : undefined);
+        // webkitRelativePath 是只读的，解压路径记在 _sbPath 上（素材库按它保留 素材图/素材音频 目录）
+        try {
+          outFile._sbPath = name;
+        } catch (error) {
+          /* 只读环境忽略，退回按文件名 */
+        }
+        media.push(outFile);
+        continue;
+      }
       const text = new TextDecoder("utf-8").decode(raw).replace(/^\uFEFF/, "");
-      out.push({
-        name: name.split("/").pop(),
+      texts.push({
+        name: baseName,
         path: name,
         size: text.length,
         text: async () => text,
       });
     }
-    return out;
+    return { texts, media };
   }
 
   /** 拖文件夹进来时递归取里面的文件 */
@@ -6047,8 +6404,8 @@ export function createStoryboardPanel(root, app) {
     }
     if (manifest.missing && manifest.missing.length) {
       logLine(
-        `14 挂图清单自报 ${manifest.missing.length} 张缺图：应用到这些段时会报「第 N 张缺图」并中止，先补素材`,
-        "warn"
+        `14 挂图清单自报 ${manifest.missing.length} 张图在出包端 plates/ 里找不到（新交付包可能已放进 素材图/）：以素材库实际文件为准，真缺图时应用会报「第 N 张缺图」并中止`,
+        "info"
       );
     }
     if (state.doc) renderList();
@@ -6248,8 +6605,9 @@ export function createStoryboardPanel(root, app) {
     }
     if (!files.length) return;
 
-    // 压缩包：先解出里面的文本，再按多选流程走
+    // 压缩包：解出里面的文本镜表 + 素材文件（素材图/ 素材音频/），文本走多选流程，素材进素材库
     const expanded = [];
+    const zipAssets = [];
     for (const file of files) {
       if (!/\.zip$/i.test(file.name)) {
         expanded.push(file);
@@ -6257,19 +6615,30 @@ export function createStoryboardPanel(root, app) {
       }
       try {
         const inner = await unzipPack(file);
-        if (!inner.length) {
-          logLine(`${file.name} 里没有可解析的文本镜表`, "warn");
+        if (inner.media.length) zipAssets.push(...inner.media);
+        if (!inner.texts.length) {
+          logLine(`${file.name} 里没有可解析的文本镜表`, inner.media.length ? "info" : "warn");
         } else {
-          logLine(`已解压 ${file.name}：${inner.length} 个文本文件`, "ok");
-          expanded.push(...inner);
+          logLine(
+            `已解压 ${file.name}：${inner.texts.length} 个文本文件${inner.media.length ? `、${inner.media.length} 个素材（图片/音频）` : ""}`,
+            "ok"
+          );
+          expanded.push(...inner.texts);
         }
       } catch (error) {
         logLine(`解压 ${file.name} 失败：${error.message}`, "err");
         toast(`解压 ${file.name} 失败：${error.message}`, "err");
       }
     }
-    if (!expanded.length) return;
-    if (expanded.length === 1) return importFile(expanded[0]);
+    if (!expanded.length) {
+      if (zipAssets.length) await importAssetFolder(zipAssets, { fromPack: true });
+      return;
+    }
+    if (expanded.length === 1) {
+      await importFile(expanded[0]);
+      if (zipAssets.length) await importAssetFolder(zipAssets, { fromPack: true });
+      return;
+    }
 
     const entries = [];
     for (const file of expanded) {
@@ -6438,6 +6807,10 @@ export function createStoryboardPanel(root, app) {
     persist();
     if (entries.some((entry) => entry.kind === "frames")) {
       logLine("02 首尾帧表暂不单独导入（首尾帧已随 09 / 12 进卡）", "info");
+    }
+    // 压缩包里带的 素材图/ 素材音频/ 一起进素材库（整包导入一步到位，不用再单独选文件夹）
+    if (zipAssets.length) {
+      await importAssetFolder(zipAssets, { fromPack: true });
     }
   }
 
@@ -6691,6 +7064,18 @@ export function createStoryboardPanel(root, app) {
       resetUploads();
       persist();
       toast("抠图底色已更新，下次应用会重新上传素材", "ok");
+    } else if (target.dataset.el === "local-share-url") {
+      settings().localShareUrl = String(target.value || "").trim() || DEFAULT_LOCAL_SHARE_URL;
+      persist();
+      probeLocalShare(true).then((info) => {
+        setLocalShareStatus(info);
+        toast(info ? "本地素材服务已连接" : "没检测到本地素材服务：确认已在本机启动 bat", info ? "ok" : "err");
+      });
+    } else if (target.dataset.el === "local-share-public") {
+      settings().localSharePublic = String(target.value || "").trim();
+      persist();
+      probeLocalShare(true).then((info) => setLocalShareStatus(info));
+      toast("外网地址已保存：下次上传素材时按它给服务器拉取", "ok");
     } else if (target.dataset.el === "drop-cn-sound") {
       settings().dropCnSound = !!target.checked;
       persist();
@@ -6764,6 +7149,24 @@ export function createStoryboardPanel(root, app) {
       syncLibraryToComfy().finally(() => {
         uploadAssets.disabled = false;
       });
+      return;
+    }
+    const localCheck = event.target.closest('[data-act="local-share-check"]');
+    if (localCheck) {
+      probeLocalShare(true).then((info) => {
+        setLocalShareStatus(info);
+        toast(
+          info
+            ? "本地素材服务已连接：上传素材时会由服务器直接拉取"
+            : "没检测到本地素材服务：请在本机双击「启动本地素材服务.bat」后再点检测",
+          info ? "ok" : "err"
+        );
+      });
+      return;
+    }
+    const localDownload = event.target.closest('[data-act="local-share-download"]');
+    if (localDownload) {
+      downloadLocalSharePackage();
       return;
     }
     const button = event.target.closest('[data-act="wire-refs"]');
