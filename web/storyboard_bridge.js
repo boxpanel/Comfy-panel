@@ -5,7 +5,7 @@
 const TEXT_WIDGETS = ["text", "prompt", "string"];
 
 /** 桥接模块构建号：面板徽标里一起显示，用来确认浏览器加载的是新代码 */
-export const BRIDGE_BUILD = "20261226b";
+export const BRIDGE_BUILD = "20261226c";
 
 /** 只返回真正参与执行的工作流节点（排除静音 mode 2 与旁路 mode 4） */
 export function getNodes(app) {
@@ -2314,6 +2314,19 @@ export function readH3Plan(app) {
   } catch (error) {
     return null;
   }
+}
+
+/** H3 计划的 run_name：链式输出目录 output/h3_chains/<run_name>/ 用 */
+export function readH3RunName(app) {
+  const info = readH3Plan(app);
+  if (!info) return "";
+  const widget = getWidget(info.node, "run_name");
+  let value = widget ? String(widget.value || "").trim() : "";
+  if (!value && Array.isArray(info.node.widgets_values)) {
+    const second = info.node.widgets_values[1];
+    if (typeof second === "string") value = second.trim();
+  }
+  return value;
 }
 
 /** 修改 H3 计划的某一镜（prompt / steps / seed），并同步 Scene Prompts 的当前镜 */

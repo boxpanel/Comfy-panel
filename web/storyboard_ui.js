@@ -21,7 +21,7 @@ import {
   resolveAudioRefs,
   resolveBindingAssets,
   summarize,
-} from "./storyboard_parser.js?v=20261226b";
+} from "./storyboard_parser.js?v=20261226c";
 import {
   applyUnitParams,
   autoDetectTargets,
@@ -86,13 +86,14 @@ import {
   writePlanPromptPrefix,
   writeRuleBridgeText,
   writeH3Shot,
-} from "./storyboard_bridge.js?v=20261226b";
+  readH3RunName,
+} from "./storyboard_bridge.js?v=20261226c";
 
 const STORAGE_KEY = "comfy.storyboard.panel.v1";
 const SETTINGS_REV = 3;
 // 面板版本号以插件 __version__ 为准，打开面板时从 /storyboard/version 取；
 // 下面的值只是后端接口不可用时（旧后端 / zip 安装）的占位
-let PANEL_VERSION = `v0.53.85 · 接点 · ${BRIDGE_BUILD}`;
+let PANEL_VERSION = `v0.53.86 · 接点 · ${BRIDGE_BUILD}`;
 const DRAFT_STEPS = 6;
 // 原生 Ref2V 没有 H3 计划节点，草稿靠降像素档：0.25MP 约等于 640×360
 const DRAFT_MEGAPIXELS = 0.25;
@@ -600,15 +601,39 @@ let localShareHintShown = false;
 // 手动执行完成后的成片记录：模块级只注册一次监听，交给当前面板实例处理；
 // 避免切侧栏页 / 重建面板后旧实例重复监听，把新成片写到旧 state 里
 let activeShotHooks = { start: () => {}, success: () => {} };
+// 自动模式是否在跑（跨面板实例共享）：旧实例还在跑自动时，新实例的监听不能插手记录/作废下游
+let activeAutoRun = false;
+// 服务端是否在执行任务（H3 链式工作流跑一段落盘一段，面板要在执行中轮询 segments 回填进度）
+let serverExecuting = false;
+let activeOutputPoll = null;
 if (typeof api.addEventListener === "function") {
   api.addEventListener("execution_start", (event) => {
+    serverExecuting = true;
     const promptId = event && event.detail && event.detail.prompt_id;
     if (promptId) activeShotHooks.start(promptId);
   });
+  api.addEventListener("executing", (event) => {
+    const detail = event && event.detail;
+    if (!detail || detail.node == null) serverExecuting = false;
+    else serverExecuting = true;
+  });
   api.addEventListener("execution_success", (event) => {
+    serverExecuting = false;
     const promptId = event && event.detail && event.detail.prompt_id;
     if (promptId) activeShotHooks.success(promptId);
   });
+  api.addEventListener("execution_error", () => {
+    serverExecuting = false;
+  });
+  api.addEventListener("execution_interrupted", () => {
+    serverExecuting = false;
+  });
+}
+if (typeof setInterval === "function") {
+  setInterval(() => {
+    if (!serverExecuting || typeof activeOutputPoll !== "function") return;
+    activeOutputPoll();
+  }, 10000);
 }
 
 /** 输出文件名 / 保存前缀 → 单元编号：面板把保存节点前缀写成 `<单元编号>_` */
@@ -624,6 +649,23 @@ function unitIdFromOutputName(value, units) {
     }
   }
   return best;
+}
+
+/** 一条输出记录属于哪一镜：H3 链式分段带 shotId（缺了按 chainIndex 查 Plan），普通输出按文件名前缀 */
+function unitIdFromOutputItem(item, units, planShotIds) {
+  if (!item) return "";
+  let hint = String(item.shotId || "").trim();
+  if (!hint && item.chain && Array.isArray(planShotIds)) {
+    const index = Number(item.chainIndex) || 0;
+    if (index >= 1) hint = String(planShotIds[index - 1] || "").trim();
+  }
+  if (hint) {
+    const exact = (units || []).find((unit) => unit && String(unit.id) === hint);
+    if (exact) return exact.id;
+    const byHint = unitIdFromOutputName(hint, units);
+    if (byHint) return byHint;
+  }
+  return unitIdFromOutputName(item.filename, units);
 }
 
 /** 一次 /history 记录属于哪一镜：先看输出文件名前缀，再看提交工作流里的 filename_prefix */
@@ -994,14 +1036,20 @@ export function createStoryboardPanel(root, app) {
   const promptUnits = new Map();
   activeShotHooks = {
     start(promptId) {
-      if (autoRunning || !appliedUnitId) return;
+      if (autoRunning || activeAutoRun || !appliedUnitId) return;
       promptUnits.set(promptId, appliedUnitId);
       if (promptUnits.size > 50) promptUnits.delete(promptUnits.keys().next().value);
     },
     success(promptId) {
-      if (autoRunning) return;
+      if (autoRunning || activeAutoRun) return;
       const bound = promptUnits.get(promptId) || "";
       promptUnits.delete(promptId);
+      const planMode = !!findH3PlanNode(app);
+      if (planMode) {
+        // H3 计划链式工作流：一次排队会连续生成多段，逐段成片在 output/h3_chains/<run>/segments 里，
+        // 按 shotId 回填每一镜；不要把最后合成的总片记到某一镜名下
+        syncVideosFromOutputs({ silent: true, allowChain: true }).catch(() => {});
+      }
       api
         .fetchApi(`/history/${encodeURIComponent(promptId)}`, { cache: "no-store" })
         .then((response) => (response.ok ? response.json() : null))
@@ -1013,7 +1061,12 @@ export function createStoryboardPanel(root, app) {
           const unitId = unitIdFromHistoryEntry(entry, units) || bound || appliedUnitId || "";
           if (!unitId) {
             // 页面刷新后 appliedUnitId 丢了：直接扫输出目录补齐总清单
-            syncVideosFromOutputs({ silent: true }).catch(() => {});
+            syncVideosFromOutputs({ silent: true, allowChain: planMode }).catch(() => {});
+            return;
+          }
+          if (planMode) {
+            // 链式分段已经按 shotId 回填，这里不再把合成总片记到某一镜
+            syncVideosFromOutputs({ silent: true, allowChain: true }).catch(() => {});
             return;
           }
           const boundUnit = units.find((item) => item.id === unitId);
@@ -1575,10 +1628,11 @@ export function createStoryboardPanel(root, app) {
     const rows = state.doc.units
       .map((unit) => {
         const params = unit.params || cloneTierDefaults().B;
-        const done = !!state.applied[unit.id];
         const verdict = state.verdict[unit.id];
         const label = verdict === "pass" ? "合格" : verdict === "fail" ? "不合格" : "待检";
         const video = state.videos[unit.id];
+        // 状态列：只要这一镜有成片（或已应用过）就算生成完毕，不能因为上游重跑把下游标成未生成
+        const done = !!(state.applied[unit.id] || (video && video.filename));
         return `<tr class="${verdict === "fail" ? "fail" : verdict === "pass" ? "pass" : ""}">
           <td class="pick"><input type="checkbox" data-pick="${escapeHtml(unit.id)}" title="取消勾选后全自动跳过这一镜" ${
             isPicked(unit) ? "checked" : ""
@@ -1619,7 +1673,9 @@ export function createStoryboardPanel(root, app) {
   function renderProgress() {
     const units = state.doc ? state.doc.units : [];
     const total = units.length;
-    const done = units.filter((unit) => state.applied[unit.id]).length;
+    const done = units.filter(
+      (unit) => state.applied[unit.id] || (state.videos[unit.id] && state.videos[unit.id].filename)
+    ).length;
     const pass = units.filter((unit) => state.verdict[unit.id] === "pass").length;
     const fail = units.filter((unit) => state.verdict[unit.id] === "fail").length;
     const percent = total ? Math.round((done / total) * 100) : 0;
@@ -5013,77 +5069,134 @@ export function createStoryboardPanel(root, app) {
     return dropped;
   }
 
-  /** 从 ComfyUI 输出目录回填成片：按输出前缀 `<单元编号>_` 对到单元，只补总清单里还没有的 */
+  /**
+   * 从 ComfyUI 输出目录回填成片：
+   *  - 普通工作流按输出前缀 `<单元编号>_` 对到单元；
+   *  - H3 计划链式工作流按 h3_chains/<run>/segments 里的 shotId 对到单元（一次排队会连续生成多段）。
+   * 回填的同时把「状态 / 已做进度」也标成已完成，避免 70 个成片却只显示第一镜完成。
+   */
+  let syncingOutputs = false;
   async function syncVideosFromOutputs(options = {}) {
     const units = (state.doc && state.doc.units) || [];
     if (!units.length) return { ok: false, filled: 0 };
-    let data = null;
+    if (syncingOutputs) return { ok: false, busy: true, filled: 0 };
+    syncingOutputs = true;
     try {
-      const response = await api.fetchApi("/storyboard/outputs?limit=3000", { cache: "no-store" });
-      if (!response.ok) {
-        if (!options.silent) toast(`读取输出目录失败：HTTP ${response.status}`, "err");
+      let chainRun = "";
+      try {
+        chainRun = readH3RunName(app) || "";
+      } catch (error) {
+        chainRun = "";
+      }
+      const query = `limit=3000${chainRun ? `&chain_run=${encodeURIComponent(chainRun)}` : ""}`;
+      let data = null;
+      try {
+        const response = await api.fetchApi(`/storyboard/outputs?${query}`, { cache: "no-store" });
+        if (!response.ok) {
+          if (!options.silent) toast(`读取输出目录失败：HTTP ${response.status}`, "err");
+          return { ok: false, filled: 0 };
+        }
+        data = await response.json();
+      } catch (error) {
+        if (!options.silent) {
+          toast(`读取输出目录失败：${error && error.message ? error.message : error}`, "err");
+        }
         return { ok: false, filled: 0 };
       }
-      data = await response.json();
-    } catch (error) {
-      if (!options.silent) {
-        toast(`读取输出目录失败：${error && error.message ? error.message : error}`, "err");
+      const items = data && Array.isArray(data.items) ? data.items : [];
+      // 旧版插件不写 plan.json 时，用工作流 Plan 节点里的 shots 顺序给链式分段补分镜 id
+      let planShotIds = [];
+      try {
+        const info = readH3Plan(app);
+        if (info && Array.isArray(info.shots)) {
+          planShotIds = info.shots.map((shot) => String((shot && shot.id) || ""));
+        }
+      } catch (error) {
+        planShotIds = [];
       }
-      return { ok: false, filled: 0 };
-    }
-    const items = data && Array.isArray(data.items) ? data.items : [];
-    // items 按修改时间倒序：每个单元只取最新的一条
-    const latest = new Map();
-    for (const item of items) {
-      const unitId = unitIdFromOutputName(item.filename, units);
-      if (!unitId || latest.has(unitId)) continue;
-      latest.set(unitId, item);
-    }
-    let filled = 0;
-    const applied = state.applied || {};
-    // 本批次的起点：已应用 / 已有成片里最早的时间；早于它太多的输出文件属于上一批同编号单元
-    const knownTimes = [];
-    Object.values(applied)
-      .map((value) => Number(value) || 0)
-      .filter((value) => value > 0)
-      .forEach((value) => knownTimes.push(value));
-    Object.values(state.videos || {})
-      .map((video) => Number(video && video.at) || 0)
-      .filter((value) => value > 0)
-      .forEach((value) => knownTimes.push(value));
-    const batchStart = knownTimes.length ? Math.min(...knownTimes) - 30 * 60 * 1000 : 0;
-    for (const [unitId, item] of latest) {
-      if (state.videos[unitId] && state.videos[unitId].filename) continue;
-      // 自动同步只补「本批次确实做过（应用/生成过）或生成时间落在本批次内」的单元，
-      // 避免新包同编号单元被上一批旧成片顶替；手动点「同步成片」才按输出前缀全量对齐
-      const inBatch = batchStart > 0 && (Number(item.mtime) || 0) * 1000 >= batchStart;
-      if (!options.forceAll && !applied[unitId] && !inBatch) continue;
-      const unit = units.find((entry) => entry.id === unitId);
-      const video = {
-        filename: item.filename,
-        subfolder: item.subfolder || "",
-        type: item.type || "output",
-        frames: Number((unit && unit.frames) || 0) || 0,
-        at: Math.round((Number(item.mtime) || 0) * 1000) || Date.now(),
-        fromOutputs: true,
-      };
-      state.videos[unitId] = video;
-      state.shots[unitId] = video;
-      filled += 1;
-    }
-    if (filled) {
-      persist();
-      renderOverview();
-      renderProgress();
-      renderList();
-      if (!options.silent) {
-        logLine(`已从 ComfyUI 输出目录同步成片：补回 ${filled} 个`, "ok");
-        toast(`已同步成片：补回 ${filled} 个`, "ok");
+      // items 按修改时间倒序：每个单元只取最新的一条
+      const latest = new Map();
+      for (const item of items) {
+        const unitId = unitIdFromOutputItem(item, units, planShotIds);
+        if (!unitId || latest.has(unitId)) continue;
+        latest.set(unitId, item);
       }
-    } else if (!options.silent) {
-      toast("输出目录里没有发现清单缺少的成片", "ok");
+      let filled = 0;
+      let updated = 0;
+      const applied = state.applied || {};
+      // 本批次的起点：已应用 / 已有成片里最早的时间；早于它太多的输出文件属于上一批同编号单元
+      const knownTimes = [];
+      Object.values(applied)
+        .map((value) => Number(value) || 0)
+        .filter((value) => value > 0)
+        .forEach((value) => knownTimes.push(value));
+      Object.values(state.videos || {})
+        .map((video) => Number(video && video.at) || 0)
+        .filter((value) => value > 0)
+        .forEach((value) => knownTimes.push(value));
+      const batchStart = knownTimes.length ? Math.min(...knownTimes) - 30 * 60 * 1000 : 0;
+      const allowChain = !!options.forceAll || !!options.allowChain;
+      for (const [unitId, item] of latest) {
+        const existing = state.videos[unitId];
+        const hasExisting = !!(existing && existing.filename);
+        const itemAt = Math.round((Number(item.mtime) || 0) * 1000) || Date.now();
+        if (hasExisting) {
+          // 已有成片：只有同为回填来的、且这次扫到更新的文件（链式重跑会产生新版本）才替换；
+          // 别的只要状态没勾上就顺手补上（旧版本只填成片没标状态）
+          const newer = !!existing.fromOutputs && itemAt > (Number(existing.at) || 0) + 1500;
+          if (!newer) {
+            if (!state.applied[unitId]) {
+              state.applied[unitId] = Number(existing.at) || itemAt;
+              state.selected[unitId] = false;
+              delete state.stale[unitId];
+              updated += 1;
+            }
+            continue;
+          }
+        } else {
+          // 自动轮询只补「本批次确实做过（应用/生成过）或时间落在本批次内」的单元，
+          // 以及正在跑的 H3 链式分段（同一 run_name 复用时，上一批旧分段不顶替本批）
+          const inBatch = batchStart > 0 && itemAt >= batchStart;
+          const chainOk = !!item.chain && allowChain && (batchStart === 0 || inBatch);
+          if (!options.forceAll && !applied[unitId] && !inBatch && !chainOk) continue;
+        }
+        const unit = units.find((entry) => entry.id === unitId);
+        const video = {
+          filename: item.filename,
+          subfolder: item.subfolder || "",
+          type: item.type || "output",
+          frames: Number((unit && unit.frames) || 0) || 0,
+          at: itemAt,
+          fromOutputs: true,
+          ...(item.chain ? { shotId: item.shotId || "", chain: true } : {}),
+        };
+        state.videos[unitId] = video;
+        state.shots[unitId] = video;
+        if (!state.applied[unitId]) state.applied[unitId] = itemAt;
+        state.selected[unitId] = false;
+        delete state.stale[unitId];
+        if (hasExisting) updated += 1;
+        else filled += 1;
+      }
+      if (filled || updated) {
+        persist();
+        renderOverview();
+        renderProgress();
+        renderList();
+        const tail = `${filled ? `补回 ${filled} 个` : ""}${filled && updated ? "，" : ""}${
+          updated ? `更新 ${updated} 个` : ""
+        }`;
+        if (!options.silent) {
+          logLine(`已从 ComfyUI 输出目录同步成片：${tail}`, "ok");
+          toast(`已同步成片：${tail}`, "ok");
+        }
+      } else if (!options.silent) {
+        toast("输出目录里没有发现清单缺少的成片", "ok");
+      }
+      return { ok: true, filled, updated, scanned: latest.size };
+    } finally {
+      syncingOutputs = false;
     }
-    return { ok: true, filled, scanned: latest.size };
   }
 
   function markApplied(unit, ok) {
@@ -5806,6 +5919,7 @@ export function createStoryboardPanel(root, app) {
       return;
     }
     autoRunning = true;
+    activeAutoRun = true;
     autoStopRequested = false;
     applying = true;
     el.next.disabled = true;
@@ -5970,6 +6084,7 @@ export function createStoryboardPanel(root, app) {
       toast(`自动模式异常停止：${reason}`, "err");
     } finally {
       autoRunning = false;
+      activeAutoRun = false;
       applying = false;
       if (el.next) el.next.disabled = false;
       if (el.auto) el.auto.checked = false;
@@ -7497,7 +7612,9 @@ export function createStoryboardPanel(root, app) {
   // 打开分镜总清单时顺手从输出目录补一次成片（自动模式跑完 / 刷新页面后漏记的都能补回来）
   if (el["overview-box"]) {
     el["overview-box"].addEventListener("toggle", () => {
-      if (el["overview-box"].open) syncVideosFromOutputs({ silent: true }).catch(() => {});
+      if (el["overview-box"].open) {
+        syncVideosFromOutputs({ silent: true, allowChain: serverExecuting }).catch(() => {});
+      }
     });
   }
 
@@ -7673,7 +7790,12 @@ export function createStoryboardPanel(root, app) {
   renderAll();
   refreshReady();
   loadImageFiles();
-  syncVideosFromOutputs({ silent: true }).catch(() => {});
+  // ComfyUI 正在跑任务时每 10 秒扫一次输出目录：H3 链式工作流一段一段落盘，总清单要跟着长
+  activeOutputPoll = () => {
+    if (!state.doc || !root || !root.isConnected) return;
+    syncVideosFromOutputs({ silent: true, allowChain: true }).catch(() => {});
+  };
+  syncVideosFromOutputs({ silent: true, allowChain: serverExecuting }).catch(() => {});
   // 上次自动模式停在哪：重建面板后继续显示，方便查原因
   if (state.autoNote) setAutoStatus(state.autoNote);
 
@@ -7681,7 +7803,7 @@ export function createStoryboardPanel(root, app) {
     refresh() {
       renderAll();
       refreshReady();
-      syncVideosFromOutputs({ silent: true }).catch(() => {});
+      syncVideosFromOutputs({ silent: true, allowChain: serverExecuting }).catch(() => {});
     },
     importRaw(text, sourceName) {
       importRaw(text, sourceName);

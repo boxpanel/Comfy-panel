@@ -22,6 +22,7 @@
 import asyncio
 import concurrent.futures
 import io
+import json
 import logging
 import os
 import re
@@ -41,7 +42,7 @@ from server import PromptServer
 WEB_DIRECTORY = "./web"
 
 # 版本号：与 pyproject.toml 的 [project] version 保持一致，发版时一起改
-__version__ = "0.53.85"
+__version__ = "0.53.86"
 
 PLUGIN_DIR = Path(__file__).parent
 
@@ -814,16 +815,260 @@ def _scan_output_videos(limit):
     return items[:limit], len(items)
 
 
+# H3 计划链式工作流每段落盘，插件有两套目录布局：
+#   旧布局：output/h3_chains/<run_name>/segments/clip_0001.<rev>.mp4
+#   新布局：output/h3_chains/<run_name>/generation/clips/clip_0001.<rev>.mp4（状态在 .h3/ 下）
+# 当前生效的分段记录在 checkpoints/clip_XXXX.json 指针里（format=h3_chain_segment_v3），
+# 指向 segment.id 与 segment.segment；旧版没有指针时退回扫目录 + plan.json 的 shots 顺序。
+_CHAIN_SEGMENT_RE = re.compile(r"^clip_(\d{4})(?:\.(.+))?\.(?:mp4|webm|mov|mkv|m4v)$", re.I)
+_HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
+_CHAIN_POINTER_RE = re.compile(r"^clip_(\d{4,})\.json$", re.I)
+_CHAIN_PLAN_FILES = (
+    ("plan.json",),
+    (".h3", "plan.json"),
+)
+_CHAIN_SEGMENT_DIRS = (
+    ("segments",),
+    ("clips",),
+    ("generation", "clips"),
+    (".h3", "segments"),
+    (".h3", "clips"),
+    (".h3", "generation", "clips"),
+)
+_CHAIN_BRANCH_DIRS = (
+    ("branches",),
+    (".h3", "branches"),
+)
+
+
+def _chain_branch_dirs(run_dir):
+    branches = []
+    for rel in _CHAIN_BRANCH_DIRS:
+        root = run_dir.joinpath(*rel)
+        if not root.is_dir():
+            continue
+        try:
+            for child in root.iterdir():
+                if child.is_dir():
+                    branches.append(child)
+        except OSError:
+            continue
+    return branches
+
+
+def _chain_plan_ids(run_dir):
+    """读 run 目录 plan.json，返回 {1-based 镜号: 分镜 id}。"""
+    main_files = [run_dir.joinpath(*rel) for rel in _CHAIN_PLAN_FILES]
+    branch_files = [child / "plan.json" for child in _chain_branch_dirs(run_dir)]
+    for plan_file in main_files + branch_files:
+        if not plan_file.is_file():
+            continue
+        try:
+            with open(plan_file, "r", encoding="utf-8") as fh:
+                plan = json.load(fh)
+        except Exception:
+            continue
+        if not isinstance(plan, dict):
+            continue
+        ids = {}
+        for doc in (plan, plan.get("editor_plan")):
+            shots = doc.get("shots") if isinstance(doc, dict) else None
+            if not isinstance(shots, list):
+                continue
+            for index, shot in enumerate(shots, start=1):
+                if index in ids:
+                    continue
+                if isinstance(shot, dict) and shot.get("id"):
+                    ids[index] = str(shot["id"])
+        if ids:
+            return ids
+    return {}
+
+
+def _resolve_chain_media(value, run_dir, output_root):
+    """把元数据里的分段路径解析成本机文件：先按相对 output 根目录，再按 run 目录常见子目录。"""
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    rel = raw.replace("\\", "/")
+    path = Path(rel)
+    candidates = [path] if path.is_absolute() else [output_root / path]
+    name = path.name
+    if name:
+        for sub in _CHAIN_SEGMENT_DIRS:
+            candidates.append(run_dir.joinpath(*sub) / name)
+        for branch in _chain_branch_dirs(run_dir):
+            for sub in (("segments",), ("clips",), ("generation", "clips")):
+                candidates.append(branch.joinpath(*sub) / name)
+    for candidate in candidates:
+        try:
+            if candidate.is_file():
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def _chain_pointer_segments(run_dir, output_root):
+    """从 checkpoints/clip_XXXX.json 指针拿到每镜当前生效的分段：{镜号: (文件, 分镜 id)}。"""
+    found = {}
+    ckpt_dirs = []
+    for base in (run_dir, run_dir / ".h3"):
+        candidate = base / "checkpoints"
+        if candidate.is_dir():
+            ckpt_dirs.append(candidate)
+    for branch in _chain_branch_dirs(run_dir):
+        candidate = branch / "checkpoints"
+        if candidate.is_dir():
+            ckpt_dirs.append(candidate)
+    for ckpt_dir in ckpt_dirs:
+        try:
+            names = os.listdir(ckpt_dir)
+        except OSError:
+            continue
+        for filename in names:
+            match = _CHAIN_POINTER_RE.match(filename)
+            if not match:
+                continue
+            try:
+                with open(ckpt_dir / filename, "r", encoding="utf-8") as fh:
+                    doc = json.load(fh)
+            except Exception:
+                continue
+            if not isinstance(doc, dict):
+                continue
+            seg = doc.get("segment")
+            if not isinstance(seg, dict):
+                continue
+            full = _resolve_chain_media(seg.get("segment"), run_dir, output_root)
+            if full is None:
+                continue
+            try:
+                index = int(seg.get("index") or match.group(1))
+            except (TypeError, ValueError):
+                index = int(match.group(1))
+            found[index] = (full, str(seg.get("id") or "").strip())
+    return found
+
+
+def _chain_dir_segments(run_dir, plan_ids):
+    """扫常见分段目录（旧版没有指针文件时用）：同一镜取修改时间最新的一个。"""
+    seg_dirs = []
+    for rel in _CHAIN_SEGMENT_DIRS:
+        candidate = run_dir.joinpath(*rel)
+        if candidate.is_dir():
+            seg_dirs.append(candidate)
+    for branch in _chain_branch_dirs(run_dir):
+        for rel in (("segments",), ("clips",), ("generation", "clips")):
+            candidate = branch.joinpath(*rel)
+            if candidate.is_dir():
+                seg_dirs.append(candidate)
+    found = {}
+    for seg_dir in seg_dirs:
+        try:
+            names = os.listdir(seg_dir)
+        except OSError:
+            continue
+        for filename in names:
+            match = _CHAIN_SEGMENT_RE.match(filename)
+            if not match:
+                continue
+            full = seg_dir / filename
+            try:
+                mtime = full.stat().st_mtime
+            except OSError:
+                continue
+            index = int(match.group(1))
+            tail = (match.group(2) or "").strip()
+            shot_id = plan_ids.get(index) or ""
+            if not shot_id and tail and not _HEX32_RE.match(tail):
+                shot_id = tail
+            previous = found.get(index)
+            if previous is not None and previous[2] >= mtime:
+                continue
+            found[index] = (full, shot_id, mtime)
+    return found
+
+
+def _scan_h3_chain_segments(run_name, limit):
+    """扫描 h3_chains/<run_name> 里当前 run 已保存的分段视频（带分镜 id 供面板按镜回填）。"""
+    output_root = Path(folder_paths.get_output_directory())
+    root = output_root / "h3_chains"
+    if not root.is_dir():
+        return []
+    if run_name:
+        target = root / run_name
+        runs = [target] if target.is_dir() else []
+    else:
+        try:
+            runs = [item for item in root.iterdir() if item.is_dir()]
+        except OSError:
+            runs = []
+    try:
+        root_resolved = output_root.resolve()
+    except OSError:
+        root_resolved = output_root
+    items = []
+    for run_dir in runs:
+        plan_ids = _chain_plan_ids(run_dir)
+        merged = {}
+        # 指针文件优先：它指向当前生效的分段，旧版本残留/重跑产生的新版本都能分清
+        for index, (full, shot_id) in _chain_pointer_segments(run_dir, output_root).items():
+            merged[index] = (full, shot_id or plan_ids.get(index) or "")
+        # 没有指针的（旧版插件）退回扫目录
+        for index, (full, shot_id, _mtime) in _chain_dir_segments(run_dir, plan_ids).items():
+            if index in merged:
+                continue
+            merged[index] = (full, shot_id)
+        for index, (full, shot_id) in merged.items():
+            try:
+                stat = full.stat()
+            except OSError:
+                continue
+            try:
+                rel = full.resolve().relative_to(root_resolved)
+            except (OSError, ValueError):
+                try:
+                    rel = Path("h3_chains") / run_dir.name / full.relative_to(run_dir)
+                except ValueError:
+                    continue
+            subfolder = rel.parent.as_posix()
+            items.append(
+                {
+                    "filename": rel.name,
+                    "subfolder": "" if subfolder == "." else subfolder,
+                    "type": "output",
+                    "mtime": stat.st_mtime,
+                    "size": stat.st_size,
+                    "shotId": shot_id,
+                    "chain": True,
+                    "runName": run_dir.name,
+                    "chainIndex": index,
+                }
+            )
+    items.sort(key=lambda item: item["mtime"], reverse=True)
+    return items[:limit]
+
+
 @PromptServer.instance.routes.get("/storyboard/outputs")
 async def storyboard_outputs(request):
-    """列出 output 目录里最近的视频，面板按输出前缀（D001_ 等）回填成片清单。"""
+    """列出最近的成片：普通 output 视频（按 D001_ 前缀）+ H3 链式分段（带 shotId）。"""
     try:
         limit = int(request.rel_url.query.get("limit", "2000"))
     except (TypeError, ValueError):
         limit = 2000
     limit = max(1, min(limit, 5000))
+    run_name = str(request.rel_url.query.get("chain_run", "") or "").strip().strip("/\\")
+    if run_name and (".." in run_name or "/" in run_name or "\\" in run_name):
+        return web.json_response({"ok": False, "message": "chain_run 不合法"}, status=400)
     items, total = await asyncio.to_thread(_scan_output_videos, limit)
-    return web.json_response({"ok": True, "items": items, "total": total})
+    chain_items = (
+        await asyncio.to_thread(_scan_h3_chain_segments, run_name, limit) if run_name else []
+    )
+    if chain_items:
+        items = sorted(chain_items + items, key=lambda item: item.get("mtime", 0), reverse=True)
+        total += len(chain_items)
+    return web.json_response({"ok": True, "items": items[:limit], "total": total})
 
 
 # ---------------- 批量下载：后台打包 + 进度轮询 ----------------
