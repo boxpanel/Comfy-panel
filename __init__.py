@@ -41,7 +41,7 @@ from server import PromptServer
 WEB_DIRECTORY = "./web"
 
 # 版本号：与 pyproject.toml 的 [project] version 保持一致，发版时一起改
-__version__ = "0.53.84"
+__version__ = "0.53.85"
 
 PLUGIN_DIR = Path(__file__).parent
 
@@ -775,6 +775,55 @@ async def storyboard_local_share_package(request):
             "Cache-Control": "no-store",
         },
     )
+
+
+# ---------------- 输出目录成片清单：面板回填「已生成成片」 ----------------
+
+
+def _scan_output_videos(limit):
+    """扫描 output 目录最近的视频文件（最多两层子目录），按修改时间倒序。"""
+    root = Path(folder_paths.get_output_directory())
+    items = []
+    if root.is_dir():
+        for dirpath, dirnames, filenames in os.walk(root):
+            rel_dir = Path(dirpath).relative_to(root)
+            depth = len(rel_dir.parts)
+            if depth >= 2:
+                dirnames[:] = []
+            else:
+                dirnames[:] = [name for name in dirnames if not name.startswith(".")]
+            for filename in filenames:
+                if Path(filename).suffix.lower() not in VIDEO_SUFFIXES:
+                    continue
+                full = os.path.join(dirpath, filename)
+                try:
+                    stat = os.stat(full)
+                except OSError:
+                    continue
+                subfolder = "" if rel_dir == Path(".") else rel_dir.as_posix()
+                items.append(
+                    {
+                        "filename": filename,
+                        "subfolder": subfolder,
+                        "type": "output",
+                        "mtime": stat.st_mtime,
+                        "size": stat.st_size,
+                    }
+                )
+    items.sort(key=lambda item: item["mtime"], reverse=True)
+    return items[:limit], len(items)
+
+
+@PromptServer.instance.routes.get("/storyboard/outputs")
+async def storyboard_outputs(request):
+    """列出 output 目录里最近的视频，面板按输出前缀（D001_ 等）回填成片清单。"""
+    try:
+        limit = int(request.rel_url.query.get("limit", "2000"))
+    except (TypeError, ValueError):
+        limit = 2000
+    limit = max(1, min(limit, 5000))
+    items, total = await asyncio.to_thread(_scan_output_videos, limit)
+    return web.json_response({"ok": True, "items": items, "total": total})
 
 
 # ---------------- 批量下载：后台打包 + 进度轮询 ----------------

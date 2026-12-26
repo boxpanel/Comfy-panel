@@ -21,7 +21,7 @@ import {
   resolveAudioRefs,
   resolveBindingAssets,
   summarize,
-} from "./storyboard_parser.js?v=20261226a";
+} from "./storyboard_parser.js?v=20261226b";
 import {
   applyUnitParams,
   autoDetectTargets,
@@ -86,13 +86,13 @@ import {
   writePlanPromptPrefix,
   writeRuleBridgeText,
   writeH3Shot,
-} from "./storyboard_bridge.js?v=20261226a";
+} from "./storyboard_bridge.js?v=20261226b";
 
 const STORAGE_KEY = "comfy.storyboard.panel.v1";
 const SETTINGS_REV = 3;
 // 面板版本号以插件 __version__ 为准，打开面板时从 /storyboard/version 取；
 // 下面的值只是后端接口不可用时（旧后端 / zip 安装）的占位
-let PANEL_VERSION = `v0.53.84 · 接点 · ${BRIDGE_BUILD}`;
+let PANEL_VERSION = `v0.53.85 · 接点 · ${BRIDGE_BUILD}`;
 const DRAFT_STEPS = 6;
 // 原生 Ref2V 没有 H3 计划节点，草稿靠降像素档：0.25MP 约等于 640×360
 const DRAFT_MEGAPIXELS = 0.25;
@@ -597,6 +597,56 @@ const DEFAULT_LOCAL_SHARE_URL = "http://127.0.0.1:53318";
 const localShareCache = { base: "", at: 0, info: null };
 let localShareHintShown = false;
 
+// 手动执行完成后的成片记录：模块级只注册一次监听，交给当前面板实例处理；
+// 避免切侧栏页 / 重建面板后旧实例重复监听，把新成片写到旧 state 里
+let activeShotHooks = { start: () => {}, success: () => {} };
+if (typeof api.addEventListener === "function") {
+  api.addEventListener("execution_start", (event) => {
+    const promptId = event && event.detail && event.detail.prompt_id;
+    if (promptId) activeShotHooks.start(promptId);
+  });
+  api.addEventListener("execution_success", (event) => {
+    const promptId = event && event.detail && event.detail.prompt_id;
+    if (promptId) activeShotHooks.success(promptId);
+  });
+}
+
+/** 输出文件名 / 保存前缀 → 单元编号：面板把保存节点前缀写成 `<单元编号>_` */
+function unitIdFromOutputName(value, units) {
+  const name = String(value || "");
+  if (!name) return "";
+  let best = "";
+  for (const unit of units || []) {
+    const id = String((unit && unit.id) || "");
+    if (!id) continue;
+    if (name === id || name.startsWith(`${id}_`) || name.startsWith(`${id}-`) || name.startsWith(`${id}.`)) {
+      if (id.length > best.length) best = id;
+    }
+  }
+  return best;
+}
+
+/** 一次 /history 记录属于哪一镜：先看输出文件名前缀，再看提交工作流里的 filename_prefix */
+function unitIdFromHistoryEntry(entry, units) {
+  for (const video of collectOutputVideos(entry)) {
+    const id = unitIdFromOutputName(video.filename, units);
+    if (id) return id;
+  }
+  const prompt = entry && Array.isArray(entry.prompt) ? entry.prompt : null;
+  const graph = prompt && prompt[2] && typeof prompt[2] === "object" ? prompt[2] : null;
+  if (graph) {
+    for (const node of Object.values(graph)) {
+      const inputs = node && node.inputs;
+      if (!inputs) continue;
+      const prefix = inputs.filename_prefix;
+      if (typeof prefix !== "string" || !prefix) continue;
+      const id = unitIdFromOutputName(prefix, units);
+      if (id) return id;
+    }
+  }
+  return "";
+}
+
 /**
  * 素材库放在模块作用域：切换侧栏页签会重建面板实例，
  * 文件句柄、上传进度都必须活过重建，否则上传承接会被打断、素材库变空。
@@ -829,7 +879,7 @@ export function createStoryboardPanel(root, app) {
       <div class="sb-box-body" data-el="tiers"></div>
     </details>
 
-    <details class="sb-box">
+    <details class="sb-box" data-el="overview-box">
       <summary>分镜总清单（每镜参数一览）</summary>
       <div class="sb-box-body" data-el="overview"></div>
     </details>
@@ -939,30 +989,49 @@ export function createStoryboardPanel(root, app) {
   // 上传可能由上一个面板实例发起：重建后把进度接回当前实例
   libraryListener = () => setLibraryStatus();
 
-  // 手动点「运行」也能记录输出视频：执行完成后记到最近应用的那一镜名下
-  if (typeof api.addEventListener === "function") {
-    api.addEventListener("execution_success", (event) => {
-      const promptId = event && event.detail && event.detail.prompt_id;
-      if (!promptId || !appliedUnitId || autoRunning) return;
+  // 手动点「运行」也能记录输出视频：优先按历史记录里的输出前缀 / filename_prefix 认镜，
+  // 其次用 execution_start 绑定的「排队时的镜」，最后才用最近应用的 appliedUnitId
+  const promptUnits = new Map();
+  activeShotHooks = {
+    start(promptId) {
+      if (autoRunning || !appliedUnitId) return;
+      promptUnits.set(promptId, appliedUnitId);
+      if (promptUnits.size > 50) promptUnits.delete(promptUnits.keys().next().value);
+    },
+    success(promptId) {
+      if (autoRunning) return;
+      const bound = promptUnits.get(promptId) || "";
+      promptUnits.delete(promptId);
       api
         .fetchApi(`/history/${encodeURIComponent(promptId)}`, { cache: "no-store" })
         .then((response) => (response.ok ? response.json() : null))
         .then((data) => {
-          const videos = collectOutputVideos(data && data[promptId]);
+          const entry = data && data[promptId];
+          const videos = collectOutputVideos(entry);
           if (!videos.length) return;
-          const boundUnit = state.doc && state.doc.units.find((item) => item.id === appliedUnitId);
-          recordShot(appliedUnitId, {
+          const units = state.doc ? state.doc.units : [];
+          const unitId = unitIdFromHistoryEntry(entry, units) || bound || appliedUnitId || "";
+          if (!unitId) {
+            // 页面刷新后 appliedUnitId 丢了：直接扫输出目录补齐总清单
+            syncVideosFromOutputs({ silent: true }).catch(() => {});
+            return;
+          }
+          const boundUnit = units.find((item) => item.id === unitId);
+          if (!boundUnit) return;
+          recordShot(unitId, {
             ...videos[0],
-            frames: Number(boundUnit && boundUnit.frames) || 0,
+            frames: Number(boundUnit.frames) || 0,
             at: Date.now(),
           });
           persist();
-          // 下一镜卡片上要出现「取上一镜末帧」
+          // 下一镜卡片上要出现「取上一镜末帧」；总清单的「已生成 N 个成片」也要立刻刷新
           renderList();
+          renderOverview();
+          renderProgress();
         })
         .catch(() => {});
-    });
-  }
+    },
+  };
 
   function persist() {
     try {
@@ -1541,6 +1610,7 @@ export function createStoryboardPanel(root, app) {
     const videoCount = state.doc.units.filter((unit) => state.videos[unit.id]).length;
     const bar = `<div class="sb-ov-bar">
       <button class="sb-btn" data-ov="downloadall" ${videoCount ? "" : "disabled"} title="把清单里已生成的成片打成一个 zip 下载">⬇ 打包下载成片</button>
+      <button class="sb-btn" data-ov="sync-videos" title="扫描 ComfyUI 输出目录里按编号前缀（如 D001_）生成的成片，把清单里漏记的补回来">↻ 同步成片</button>
       <span class="sb-hint">${videoCount ? `已生成 ${videoCount} 个成片` : "还没有已生成的成片"}</span>
     </div>`;
     el.overview.innerHTML = `${bar}<table class="sb-ov">${head}${rows}</table>`;
@@ -4943,6 +5013,79 @@ export function createStoryboardPanel(root, app) {
     return dropped;
   }
 
+  /** 从 ComfyUI 输出目录回填成片：按输出前缀 `<单元编号>_` 对到单元，只补总清单里还没有的 */
+  async function syncVideosFromOutputs(options = {}) {
+    const units = (state.doc && state.doc.units) || [];
+    if (!units.length) return { ok: false, filled: 0 };
+    let data = null;
+    try {
+      const response = await api.fetchApi("/storyboard/outputs?limit=3000", { cache: "no-store" });
+      if (!response.ok) {
+        if (!options.silent) toast(`读取输出目录失败：HTTP ${response.status}`, "err");
+        return { ok: false, filled: 0 };
+      }
+      data = await response.json();
+    } catch (error) {
+      if (!options.silent) {
+        toast(`读取输出目录失败：${error && error.message ? error.message : error}`, "err");
+      }
+      return { ok: false, filled: 0 };
+    }
+    const items = data && Array.isArray(data.items) ? data.items : [];
+    // items 按修改时间倒序：每个单元只取最新的一条
+    const latest = new Map();
+    for (const item of items) {
+      const unitId = unitIdFromOutputName(item.filename, units);
+      if (!unitId || latest.has(unitId)) continue;
+      latest.set(unitId, item);
+    }
+    let filled = 0;
+    const applied = state.applied || {};
+    // 本批次的起点：已应用 / 已有成片里最早的时间；早于它太多的输出文件属于上一批同编号单元
+    const knownTimes = [];
+    Object.values(applied)
+      .map((value) => Number(value) || 0)
+      .filter((value) => value > 0)
+      .forEach((value) => knownTimes.push(value));
+    Object.values(state.videos || {})
+      .map((video) => Number(video && video.at) || 0)
+      .filter((value) => value > 0)
+      .forEach((value) => knownTimes.push(value));
+    const batchStart = knownTimes.length ? Math.min(...knownTimes) - 30 * 60 * 1000 : 0;
+    for (const [unitId, item] of latest) {
+      if (state.videos[unitId] && state.videos[unitId].filename) continue;
+      // 自动同步只补「本批次确实做过（应用/生成过）或生成时间落在本批次内」的单元，
+      // 避免新包同编号单元被上一批旧成片顶替；手动点「同步成片」才按输出前缀全量对齐
+      const inBatch = batchStart > 0 && (Number(item.mtime) || 0) * 1000 >= batchStart;
+      if (!options.forceAll && !applied[unitId] && !inBatch) continue;
+      const unit = units.find((entry) => entry.id === unitId);
+      const video = {
+        filename: item.filename,
+        subfolder: item.subfolder || "",
+        type: item.type || "output",
+        frames: Number((unit && unit.frames) || 0) || 0,
+        at: Math.round((Number(item.mtime) || 0) * 1000) || Date.now(),
+        fromOutputs: true,
+      };
+      state.videos[unitId] = video;
+      state.shots[unitId] = video;
+      filled += 1;
+    }
+    if (filled) {
+      persist();
+      renderOverview();
+      renderProgress();
+      renderList();
+      if (!options.silent) {
+        logLine(`已从 ComfyUI 输出目录同步成片：补回 ${filled} 个`, "ok");
+        toast(`已同步成片：补回 ${filled} 个`, "ok");
+      }
+    } else if (!options.silent) {
+      toast("输出目录里没有发现清单缺少的成片", "ok");
+    }
+    return { ok: true, filled, scanned: latest.size };
+  }
+
   function markApplied(unit, ok) {
     let dropped = [];
     if (ok) {
@@ -5835,6 +5978,8 @@ export function createStoryboardPanel(root, app) {
       renderList();
       renderOverview();
       refreshReady();
+      // 收尾再扫一次输出目录：个别执行结果没被监听抓到的成片也能补回总清单
+      syncVideosFromOutputs({ silent: true }).catch(() => {});
     }
   }
 
@@ -5978,6 +6123,8 @@ export function createStoryboardPanel(root, app) {
         missing.length || warnings.length ? "warn" : "ok"
       );
     }
+    // 导入完成后按输出前缀把已经生成好的成片补回总清单
+    syncVideosFromOutputs({ silent: true }).catch(() => {});
   }
 
   async function importFile(file) {
@@ -7315,6 +7462,10 @@ export function createStoryboardPanel(root, app) {
         downloadAllVideos();
         return;
       }
+      if (target.dataset.ov === "sync-videos") {
+        syncVideosFromOutputs({ silent: false, forceAll: true }).catch(() => {});
+        return;
+      }
       const unitId = target.dataset.id;
       if (!unitId) return;
       if (target.dataset.ov === "watch") {
@@ -7340,6 +7491,13 @@ export function createStoryboardPanel(root, app) {
       persist();
       renderOverview();
       renderProgress();
+    });
+  }
+
+  // 打开分镜总清单时顺手从输出目录补一次成片（自动模式跑完 / 刷新页面后漏记的都能补回来）
+  if (el["overview-box"]) {
+    el["overview-box"].addEventListener("toggle", () => {
+      if (el["overview-box"].open) syncVideosFromOutputs({ silent: true }).catch(() => {});
     });
   }
 
@@ -7515,6 +7673,7 @@ export function createStoryboardPanel(root, app) {
   renderAll();
   refreshReady();
   loadImageFiles();
+  syncVideosFromOutputs({ silent: true }).catch(() => {});
   // 上次自动模式停在哪：重建面板后继续显示，方便查原因
   if (state.autoNote) setAutoStatus(state.autoNote);
 
@@ -7522,6 +7681,7 @@ export function createStoryboardPanel(root, app) {
     refresh() {
       renderAll();
       refreshReady();
+      syncVideosFromOutputs({ silent: true }).catch(() => {});
     },
     importRaw(text, sourceName) {
       importRaw(text, sourceName);
