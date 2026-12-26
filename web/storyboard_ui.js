@@ -21,7 +21,7 @@ import {
   resolveAudioRefs,
   resolveBindingAssets,
   summarize,
-} from "./storyboard_parser.js?v=20261226c";
+} from "./storyboard_parser.js?v=20261226d";
 import {
   applyUnitParams,
   autoDetectTargets,
@@ -87,13 +87,13 @@ import {
   writeRuleBridgeText,
   writeH3Shot,
   readH3RunName,
-} from "./storyboard_bridge.js?v=20261226c";
+} from "./storyboard_bridge.js?v=20261226d";
 
 const STORAGE_KEY = "comfy.storyboard.panel.v1";
 const SETTINGS_REV = 3;
 // 面板版本号以插件 __version__ 为准，打开面板时从 /storyboard/version 取；
 // 下面的值只是后端接口不可用时（旧后端 / zip 安装）的占位
-let PANEL_VERSION = `v0.53.86 · 接点 · ${BRIDGE_BUILD}`;
+let PANEL_VERSION = `v0.53.87 · 接点 · ${BRIDGE_BUILD}`;
 const DRAFT_STEPS = 6;
 // 原生 Ref2V 没有 H3 计划节点，草稿靠降像素档：0.25MP 约等于 640×360
 const DRAFT_MEGAPIXELS = 0.25;
@@ -606,6 +606,22 @@ let activeAutoRun = false;
 // 服务端是否在执行任务（H3 链式工作流跑一段落盘一段，面板要在执行中轮询 segments 回填进度）
 let serverExecuting = false;
 let activeOutputPoll = null;
+let pollTicks = 0;
+let backendChainWarned = false;
+
+/** 问一下服务端队列里有没有正在跑的任务：事件漏了（刷新页面 / 前端事件格式不同）时兜底 */
+async function probeServerBusy() {
+  try {
+    const response = await api.fetchApi("/queue", { cache: "no-store" });
+    if (!response || !response.ok) return false;
+    const data = await response.json();
+    const running = data && Array.isArray(data.queue_running) ? data.queue_running : [];
+    return running.length > 0;
+  } catch (error) {
+    return false;
+  }
+}
+
 if (typeof api.addEventListener === "function") {
   api.addEventListener("execution_start", (event) => {
     serverExecuting = true;
@@ -614,8 +630,14 @@ if (typeof api.addEventListener === "function") {
   });
   api.addEventListener("executing", (event) => {
     const detail = event && event.detail;
-    if (!detail || detail.node == null) serverExecuting = false;
-    else serverExecuting = true;
+    // 新版前端 detail 是 {node, display_node, prompt_id}，旧版是节点 id 字符串。
+    // 只在这里标「在跑」，不在这里判结束（结束统一由下面三个终止事件收尾）
+    if (detail == null) return;
+    if (typeof detail === "object" && detail.node == null) return;
+    serverExecuting = true;
+  });
+  api.addEventListener("progress", () => {
+    serverExecuting = true;
   });
   api.addEventListener("execution_success", (event) => {
     serverExecuting = false;
@@ -631,9 +653,27 @@ if (typeof api.addEventListener === "function") {
 }
 if (typeof setInterval === "function") {
   setInterval(() => {
-    if (!serverExecuting || typeof activeOutputPoll !== "function") return;
-    activeOutputPoll();
-  }, 10000);
+    if (typeof activeOutputPoll !== "function") return;
+    pollTicks += 1;
+    if (serverExecuting) {
+      // 链式工作流一段一段落盘：执行中每 5 秒扫一次输出目录，每完成一段状态就刷新
+      activeOutputPoll();
+      // 偶尔核对队列，防止没收到终止事件导致一直空轮询
+      if (pollTicks % 12 === 0) {
+        probeServerBusy().then((busy) => {
+          if (!busy) serverExecuting = false;
+        });
+      }
+      return;
+    }
+    // 没在执行：每 15 秒探一次队列，面板打开时任务已在跑也能恢复轮询
+    if (pollTicks % 3 !== 0) return;
+    probeServerBusy().then((busy) => {
+      if (!busy || typeof activeOutputPoll !== "function") return;
+      serverExecuting = true;
+      activeOutputPoll();
+    });
+  }, 5000);
 }
 
 /** 输出文件名 / 保存前缀 → 单元编号：面板把保存节点前缀写成 `<单元编号>_` */
@@ -651,21 +691,37 @@ function unitIdFromOutputName(value, units) {
   return best;
 }
 
-/** 一条输出记录属于哪一镜：H3 链式分段带 shotId（缺了按 chainIndex 查 Plan），普通输出按文件名前缀 */
+/** 一条输出记录属于哪一镜：H3 链式分段带 shotId（缺了按 chainIndex 查 Plan / 单元顺序），普通输出按文件名前缀 */
 function unitIdFromOutputItem(item, units, planShotIds) {
   if (!item) return "";
-  let hint = String(item.shotId || "").trim();
-  if (!hint && item.chain && Array.isArray(planShotIds)) {
-    const index = Number(item.chainIndex) || 0;
-    if (index >= 1) hint = String(planShotIds[index - 1] || "").trim();
-  }
-  if (hint) {
-    const exact = (units || []).find((unit) => unit && String(unit.id) === hint);
+  const list = units || [];
+  const matchId = (value) => {
+    const hint = String(value || "").trim();
+    if (!hint) return "";
+    const exact = list.find((unit) => unit && String(unit.id) === hint);
     if (exact) return exact.id;
-    const byHint = unitIdFromOutputName(hint, units);
-    if (byHint) return byHint;
+    return unitIdFromOutputName(hint, list);
+  };
+  let hit = matchId(item.shotId);
+  if (hit) return hit;
+  hit = unitIdFromOutputName(item.filename, list);
+  if (hit) return hit;
+  if (item.chain) {
+    const index = Number(item.chainIndex) || 0;
+    if (index >= 1) {
+      // 旧版插件不写 plan.json 时，用工作流 Plan 节点的镜序补分镜 id
+      if (Array.isArray(planShotIds) && planShotIds.length) {
+        hit = matchId(planShotIds[index - 1]);
+        if (hit) return hit;
+      }
+      // 最后兜底：Plan 的镜序与分镜单元顺序一致（面板「写入全部」就是按这个顺序写的）
+      if (index <= list.length) {
+        const unit = list[index - 1];
+        if (unit && unit.id) return unit.id;
+      }
+    }
   }
-  return unitIdFromOutputName(item.filename, units);
+  return "";
 }
 
 /** 一次 /history 记录属于哪一镜：先看输出文件名前缀，再看提交工作流里的 filename_prefix */
@@ -1046,7 +1102,7 @@ export function createStoryboardPanel(root, app) {
       promptUnits.delete(promptId);
       const planMode = !!findH3PlanNode(app);
       if (planMode) {
-        // H3 计划链式工作流：一次排队会连续生成多段，逐段成片在 output/h3_chains/<run>/segments 里，
+        // H3 计划链式工作流：一次排队会连续生成多段，逐段成片在 output/h3_chains/<run>/ 里，
         // 按 shotId 回填每一镜；不要把最后合成的总片记到某一镜名下
         syncVideosFromOutputs({ silent: true, allowChain: true }).catch(() => {});
       }
@@ -1056,17 +1112,30 @@ export function createStoryboardPanel(root, app) {
         .then((data) => {
           const entry = data && data[promptId];
           const videos = collectOutputVideos(entry);
-          if (!videos.length) return;
           const units = state.doc ? state.doc.units : [];
-          const unitId = unitIdFromHistoryEntry(entry, units) || bound || appliedUnitId || "";
+          const byHistory = entry ? unitIdFromHistoryEntry(entry, units) : "";
+          if (planMode) {
+            // 链式分段由 syncVideosFromOutputs 按 shotId 逐段回填；
+            // /history 能明确认出是哪一镜的成片时也立刻记上（每镜完成即刷新），
+            // 认不出来的是合成总片，不能记到某一镜名下
+            if (!videos.length || !byHistory) return;
+            const unit = units.find((item) => item.id === byHistory);
+            if (!unit) return;
+            recordShot(byHistory, { ...videos[0], frames: Number(unit.frames) || 0, at: Date.now() });
+            if (!state.applied[byHistory]) state.applied[byHistory] = Date.now();
+            state.selected[byHistory] = false;
+            delete state.stale[byHistory];
+            persist();
+            renderList();
+            renderOverview();
+            renderProgress();
+            return;
+          }
+          if (!videos.length) return;
+          const unitId = byHistory || bound || appliedUnitId || "";
           if (!unitId) {
             // 页面刷新后 appliedUnitId 丢了：直接扫输出目录补齐总清单
             syncVideosFromOutputs({ silent: true, allowChain: planMode }).catch(() => {});
-            return;
-          }
-          if (planMode) {
-            // 链式分段已经按 shotId 回填，这里不再把合成总片记到某一镜
-            syncVideosFromOutputs({ silent: true, allowChain: true }).catch(() => {});
             return;
           }
           const boundUnit = units.find((item) => item.id === unitId);
@@ -1664,7 +1733,7 @@ export function createStoryboardPanel(root, app) {
     const videoCount = state.doc.units.filter((unit) => state.videos[unit.id]).length;
     const bar = `<div class="sb-ov-bar">
       <button class="sb-btn" data-ov="downloadall" ${videoCount ? "" : "disabled"} title="把清单里已生成的成片打成一个 zip 下载">⬇ 打包下载成片</button>
-      <button class="sb-btn" data-ov="sync-videos" title="扫描 ComfyUI 输出目录里按编号前缀（如 D001_）生成的成片，把清单里漏记的补回来">↻ 同步成片</button>
+      <button class="sb-btn" data-ov="sync-videos" title="扫描 ComfyUI 输出目录（含 H3 链式分段）里已生成的成片，把清单里漏记的补回来">↻ 同步成片</button>
       <span class="sb-hint">${videoCount ? `已生成 ${videoCount} 个成片` : "还没有已生成的成片"}</span>
     </div>`;
     el.overview.innerHTML = `${bar}<table class="sb-ov">${head}${rows}</table>`;
@@ -5104,6 +5173,17 @@ export function createStoryboardPanel(root, app) {
         return { ok: false, filled: 0 };
       }
       const items = data && Array.isArray(data.items) ? data.items : [];
+      const chainCount = data && data.chainCount != null ? Number(data.chainCount) || 0 : null;
+      // 前端已更新但后端没重启时，后端还不认识 chain_run：把原因说清楚，别让人以为功能坏了
+      if (chainRun && data && data.chainScan !== true && !backendChainWarned) {
+        backendChainWarned = true;
+        const hint = "服务器后端还是旧版接口（不认识 chain_run）：重启 ComfyUI 后再点「同步成片」";
+        logLine(hint, "err");
+        if (!options.silent) toast(hint, "err");
+      }
+      const scanNote = `（扫到 ${items.length} 条输出${chainCount !== null ? `，链式分段 ${chainCount} 条` : ""}${
+        chainRun ? `，run=${chainRun}` : ""
+      }）`;
       // 旧版插件不写 plan.json 时，用工作流 Plan 节点里的 shots 顺序给链式分段补分镜 id
       let planShotIds = [];
       try {
@@ -5187,13 +5267,14 @@ export function createStoryboardPanel(root, app) {
           updated ? `更新 ${updated} 个` : ""
         }`;
         if (!options.silent) {
-          logLine(`已从 ComfyUI 输出目录同步成片：${tail}`, "ok");
+          logLine(`已从 ComfyUI 输出目录同步成片：${tail}${scanNote}`, "ok");
           toast(`已同步成片：${tail}`, "ok");
         }
       } else if (!options.silent) {
-        toast("输出目录里没有发现清单缺少的成片", "ok");
+        toast(`没有发现清单缺少的成片${scanNote}`, "ok");
+        logLine(`同步成片：没有变化${scanNote}`, "info");
       }
-      return { ok: true, filled, updated, scanned: latest.size };
+      return { ok: true, filled, updated, scanned: latest.size, chainCount };
     } finally {
       syncingOutputs = false;
     }
@@ -6025,7 +6106,11 @@ export function createStoryboardPanel(root, app) {
           break;
         }
         // 记下这一镜的输出视频：下一镜会把它接到 ref_videos（<Video 1>）
-        if (finished.videos && finished.videos.length) {
+        if (findH3PlanNode(app)) {
+          // H3 计划链式工作流：一次排队会跑完全部分段，成片按 shotId 回填，
+          // 不把最后合成的总片记到当前这一镜名下
+          await syncVideosFromOutputs({ silent: true, allowChain: true });
+        } else if (finished.videos && finished.videos.length) {
           // 记下生成时的帧数：段头后来改过长度时，接续前能提示先重跑上一段；
           // 新出片会作废下游续接段，避免前后动作断层
           recordShot(unit.id, { ...finished.videos[0], frames: Number(unit.frames) || 0, at: Date.now() });
@@ -6094,7 +6179,7 @@ export function createStoryboardPanel(root, app) {
       renderOverview();
       refreshReady();
       // 收尾再扫一次输出目录：个别执行结果没被监听抓到的成片也能补回总清单
-      syncVideosFromOutputs({ silent: true }).catch(() => {});
+      syncVideosFromOutputs({ silent: true, allowChain: true }).catch(() => {});
     }
   }
 
@@ -7790,7 +7875,7 @@ export function createStoryboardPanel(root, app) {
   renderAll();
   refreshReady();
   loadImageFiles();
-  // ComfyUI 正在跑任务时每 10 秒扫一次输出目录：H3 链式工作流一段一段落盘，总清单要跟着长
+  // ComfyUI 正在跑任务时每 5 秒扫一次输出目录：H3 链式工作流一段一段落盘，总清单要跟着长
   activeOutputPoll = () => {
     if (!state.doc || !root || !root.isConnected) return;
     syncVideosFromOutputs({ silent: true, allowChain: true }).catch(() => {});

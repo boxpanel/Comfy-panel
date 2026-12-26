@@ -42,7 +42,7 @@ from server import PromptServer
 WEB_DIRECTORY = "./web"
 
 # 版本号：与 pyproject.toml 的 [project] version 保持一致，发版时一起改
-__version__ = "0.53.86"
+__version__ = "0.53.87"
 
 PLUGIN_DIR = Path(__file__).parent
 
@@ -820,7 +820,7 @@ def _scan_output_videos(limit):
 #   新布局：output/h3_chains/<run_name>/generation/clips/clip_0001.<rev>.mp4（状态在 .h3/ 下）
 # 当前生效的分段记录在 checkpoints/clip_XXXX.json 指针里（format=h3_chain_segment_v3），
 # 指向 segment.id 与 segment.segment；旧版没有指针时退回扫目录 + plan.json 的 shots 顺序。
-_CHAIN_SEGMENT_RE = re.compile(r"^clip_(\d{4})(?:\.(.+))?\.(?:mp4|webm|mov|mkv|m4v)$", re.I)
+_CHAIN_SEGMENT_RE = re.compile(r"^clip_(\d{4,})(?:[._-](.+))?\.(?:mp4|webm|mov|mkv|m4v)$", re.I)
 _HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 _CHAIN_POINTER_RE = re.compile(r"^clip_(\d{4,})\.json$", re.I)
 _CHAIN_PLAN_FILES = (
@@ -975,6 +975,8 @@ def _chain_dir_segments(run_dir, plan_ids):
                 continue
             full = seg_dir / filename
             try:
+                if not full.is_file():
+                    continue
                 mtime = full.stat().st_mtime
             except OSError:
                 continue
@@ -988,6 +990,50 @@ def _chain_dir_segments(run_dir, plan_ids):
                 continue
             found[index] = (full, shot_id, mtime)
     return found
+
+
+def _scan_h3_run(run_dir, output_root, root_resolved):
+    """扫一个 run 目录，返回已保存分段的条目（带 shotId / chainIndex）。"""
+    plan_ids = _chain_plan_ids(run_dir)
+    merged = {}
+    # 指针文件优先：它指向当前生效的分段，旧版本残留/重跑产生的新版本都能分清
+    for index, (full, shot_id) in _chain_pointer_segments(run_dir, output_root).items():
+        merged[index] = (full, shot_id or plan_ids.get(index) or "")
+    # 没有指针的（旧版插件）退回扫目录
+    for index, (full, shot_id, _mtime) in _chain_dir_segments(run_dir, plan_ids).items():
+        if index in merged:
+            continue
+        merged[index] = (full, shot_id)
+    items = []
+    for index, (full, shot_id) in merged.items():
+        try:
+            if not full.is_file():
+                continue
+            stat = full.stat()
+        except OSError:
+            continue
+        try:
+            rel = full.resolve().relative_to(root_resolved)
+        except (OSError, ValueError):
+            try:
+                rel = Path("h3_chains") / run_dir.name / full.relative_to(run_dir)
+            except ValueError:
+                continue
+        subfolder = rel.parent.as_posix()
+        items.append(
+            {
+                "filename": rel.name,
+                "subfolder": "" if subfolder == "." else subfolder,
+                "type": "output",
+                "mtime": stat.st_mtime,
+                "size": stat.st_size,
+                "shotId": shot_id,
+                "chain": True,
+                "runName": run_dir.name,
+                "chainIndex": index,
+            }
+        )
+    return items
 
 
 def _scan_h3_chain_segments(run_name, limit):
@@ -1010,42 +1056,11 @@ def _scan_h3_chain_segments(run_name, limit):
         root_resolved = output_root
     items = []
     for run_dir in runs:
-        plan_ids = _chain_plan_ids(run_dir)
-        merged = {}
-        # 指针文件优先：它指向当前生效的分段，旧版本残留/重跑产生的新版本都能分清
-        for index, (full, shot_id) in _chain_pointer_segments(run_dir, output_root).items():
-            merged[index] = (full, shot_id or plan_ids.get(index) or "")
-        # 没有指针的（旧版插件）退回扫目录
-        for index, (full, shot_id, _mtime) in _chain_dir_segments(run_dir, plan_ids).items():
-            if index in merged:
-                continue
-            merged[index] = (full, shot_id)
-        for index, (full, shot_id) in merged.items():
-            try:
-                stat = full.stat()
-            except OSError:
-                continue
-            try:
-                rel = full.resolve().relative_to(root_resolved)
-            except (OSError, ValueError):
-                try:
-                    rel = Path("h3_chains") / run_dir.name / full.relative_to(run_dir)
-                except ValueError:
-                    continue
-            subfolder = rel.parent.as_posix()
-            items.append(
-                {
-                    "filename": rel.name,
-                    "subfolder": "" if subfolder == "." else subfolder,
-                    "type": "output",
-                    "mtime": stat.st_mtime,
-                    "size": stat.st_size,
-                    "shotId": shot_id,
-                    "chain": True,
-                    "runName": run_dir.name,
-                    "chainIndex": index,
-                }
-            )
+        try:
+            items.extend(_scan_h3_run(run_dir, output_root, root_resolved))
+        except Exception:  # 某个 run 目录文件异常不能影响其它 run / 普通输出扫描
+            LOGGER.exception("扫描 H3 链式分段失败：%s", run_dir)
+            continue
     items.sort(key=lambda item: item["mtime"], reverse=True)
     return items[:limit]
 
@@ -1062,13 +1077,37 @@ async def storyboard_outputs(request):
     if run_name and (".." in run_name or "/" in run_name or "\\" in run_name):
         return web.json_response({"ok": False, "message": "chain_run 不合法"}, status=400)
     items, total = await asyncio.to_thread(_scan_output_videos, limit)
-    chain_items = (
-        await asyncio.to_thread(_scan_h3_chain_segments, run_name, limit) if run_name else []
-    )
+    chain_items = []
+    if run_name:
+        try:
+            chain_items = await asyncio.to_thread(_scan_h3_chain_segments, run_name, limit)
+        except Exception:
+            LOGGER.exception("扫描 H3 链式分段失败")
+            chain_items = []
+        if not chain_items:
+            # run 名对应的目录不存在（名字被改过 / 插件版本不同）时退回扫全部 run，
+            # 由前端按 shotId / 批次时间窗对齐
+            try:
+                root = Path(folder_paths.get_output_directory()) / "h3_chains"
+                if root.is_dir() and not (root / run_name).is_dir():
+                    chain_items = await asyncio.to_thread(_scan_h3_chain_segments, "", limit)
+            except Exception:
+                LOGGER.exception("扫描 H3 链式分段（全部 run）失败")
+                chain_items = []
     if chain_items:
         items = sorted(chain_items + items, key=lambda item: item.get("mtime", 0), reverse=True)
         total += len(chain_items)
-    return web.json_response({"ok": True, "items": items[:limit], "total": total})
+    return web.json_response(
+        {
+            "ok": True,
+            "items": items[:limit],
+            "total": total,
+            # 新版后端标记：前端用它识别「前端已更新但后端还没重启」的情况
+            "chainScan": True,
+            "chainRun": run_name,
+            "chainCount": len(chain_items),
+        }
+    )
 
 
 # ---------------- 批量下载：后台打包 + 进度轮询 ----------------
